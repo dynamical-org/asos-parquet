@@ -1,4 +1,4 @@
-"""Opt-in bounded retries for IEM requests made by the scheduled bounded updater.
+"""Opt-in bounded retries for IEM requests during scheduled updates and daily reconciliation.
 
 Callers that pass no policy keep their legacy retry loops unchanged. With a
 policy, each operation (one network's metadata GET, one bulk chunk's GET) gets
@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# Retry/backoff budget for one scheduled bounded update, measured from entry.
+# Retry/backoff budget for one scheduled invocation, measured from entry.
 # First attempts are not bounded by it.
 SCHEDULED_ADMISSION_BUDGET = 600.0
 
