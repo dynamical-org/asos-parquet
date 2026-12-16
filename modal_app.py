@@ -361,7 +361,7 @@ def _publish_scheduled(
     # Never reset this retry-admission deadline per year/rebase.
     fetch_deadline = (
         Deadline.after(SCHEDULED_ADMISSION_BUDGET)
-        if BOUNDED_SCHEDULED_UPDATE and not reconcile
+        if reconcile or BOUNDED_SCHEDULED_UPDATE
         else None
     )
     by_year = split_windows_by_year(windows)
@@ -603,15 +603,16 @@ def _publish_windows(
         BOUNDED_SCHEDULED_UPDATE and not manual and not reconcile and not restore_retired_metadata
     )
     # One invocation deadline survives year rollover and conditional-PUT rebases.
-    # Other modes retain the existing fetch behavior, including direct callers.
+    # Daily reconciliation uses the same retries with the full-frame publisher.
+    retry_fetch = bounded or (reconcile and not manual)
     metadata_options = (
         {"retry_policy": metadata_retry_policy(fetch_deadline)}
-        if bounded and fetch_deadline is not None
+        if retry_fetch and fetch_deadline is not None
         else {}
     )
     observation_options = (
         {"retry_policy": bulk_retry_policy(fetch_deadline)}
-        if bounded and fetch_deadline is not None
+        if retry_fetch and fetch_deadline is not None
         else {}
     )
     logger.info(f"ASOS {mode} started: windows {window_text} → s3://{s3_bucket}/{s3_key}")

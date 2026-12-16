@@ -1,7 +1,7 @@
 import io
 import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -1459,7 +1459,7 @@ def test_restore_retired_metadata_keeps_the_full_frame_path(
     assert fake_s3.puts == []
 
 
-def test_retry_policy_is_only_enabled_for_bounded_updates(
+def test_daily_retries_do_not_change_manual_or_rollback_fetches(
     monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, update_path: bool
 ) -> None:
     discovery_policies: list[Any] = []
@@ -1484,8 +1484,10 @@ def test_retry_policy_is_only_enabled_for_bounded_updates(
         assert observation_policies[0].deadline is discovery_policies[0].deadline
     else:
         assert observation_policies[0] is None
-    assert discovery_policies[1:] == [None, None]
-    assert observation_policies[1:] == [None, None]
+    assert discovery_policies[1] is not None
+    assert observation_policies[1].deadline is discovery_policies[1].deadline
+    assert discovery_policies[2] is None
+    assert observation_policies[2] is None
     assert len(fake_s3.puts) == 3
 
 
@@ -1553,6 +1555,13 @@ def _network_response() -> requests.Response:
     return response
 
 
+def _observation_response() -> requests.Response:
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b"station,valid,tmpf\nKAAA,2026-09-28 11:34,68\n"
+    return response
+
+
 def _disable_retry_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     from asos_parquet import retry
 
@@ -1561,15 +1570,32 @@ def _disable_retry_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(stations.METADATA_RETRY_PACER, "wait", lambda *args, **kwargs: None)
 
 
-@pytest.mark.parametrize("failed_endpoint", ["metadata", "observations"])
+@pytest.fixture(params=["update", "daily"])
+def scheduled_run(
+    request: pytest.FixtureRequest, update_path: bool
+) -> Callable[[], dict[str, Any]]:
+    if request.param == "daily":
+        return lambda: modal_app._reconcile_asos_data_impl(None, False, now=NOW)
+    if not update_path:
+        pytest.skip("the full-frame update rollback uses legacy retries")
+    return lambda: modal_app._update_asos_data_impl(now=NOW)
+
+
+@pytest.mark.parametrize(
+    ("failed_endpoint", "failure"),
+    [
+        ("metadata", requests.ConnectionError),
+        ("metadata", requests.exceptions.ChunkedEncodingError),
+        ("observations", requests.exceptions.ChunkedEncodingError),
+    ],
+)
 def test_recovered_transport_error_allows_scheduled_publication(
     monkeypatch: pytest.MonkeyPatch,
     fake_s3: FakeS3,
-    update_path: bool,
+    scheduled_run: Callable[[], dict[str, Any]],
     failed_endpoint: str,
+    failure: type[requests.RequestException],
 ) -> None:
-    if not update_path:
-        pytest.skip("the opt-in policy is specific to bounded updates")
     _disable_retry_waits(monkeypatch)
     monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["ZZ_ASOS"])
     monkeypatch.setattr(
@@ -1581,16 +1607,13 @@ def test_recovered_transport_error_allows_scheduled_publication(
         endpoint = "metadata" if "/geojson/" in url else "observations"
         counts[endpoint] += 1
         if endpoint == failed_endpoint and counts[endpoint] == 1:
-            raise requests.exceptions.ChunkedEncodingError("IncompleteRead: truncated response")
+            raise failure("interrupted response")
         if endpoint == "metadata":
             return _network_response()
-        response = requests.Response()
-        response.status_code = 200
-        response._content = b"station,valid,tmpf\nKAAA,2026-09-28 11:34,68\n"
-        return response
+        return _observation_response()
 
     monkeypatch.setattr(requests, "get", get)
-    result = modal_app._update_asos_data_impl(now=NOW)
+    result = scheduled_run()
 
     assert result["status"] == "success"
     assert counts[failed_endpoint] == 2
@@ -1601,10 +1624,8 @@ def test_recovered_transport_error_allows_scheduled_publication(
 def test_exhausted_network_retries_publish_partial_then_raise(
     monkeypatch: pytest.MonkeyPatch,
     fake_s3: FakeS3,
-    update_path: bool,
+    scheduled_run: Callable[[], dict[str, Any]],
 ) -> None:
-    if not update_path:
-        pytest.skip("the opt-in policy is specific to bounded updates")
     _disable_retry_waits(monkeypatch)
     monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS", "ZZ_ASOS"])
     calls: list[str] = []
@@ -1618,10 +1639,37 @@ def test_exhausted_network_retries_publish_partial_then_raise(
     monkeypatch.setattr(requests, "get", get)
     _fake_fetch(monkeypatch, _observations(_recent()))
     with pytest.raises(IncompleteFetchError, match="ZZ_ASOS"):
-        modal_app._update_asos_data_impl(now=NOW)
+        scheduled_run()
 
     assert sum("ZZ_ASOS" in url for url in calls) == 3
     assert sum("IA_ASOS" in url for url in calls) == 1
+    assert len(fake_s3.puts) == 1
+    assert pd.Timestamp(_recent()) in _valid(fake_s3.put_frame())
+
+
+def test_daily_exhausted_chunk_retries_publish_other_chunk_then_raise(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    _fake_stations(monkeypatch, pd.concat([_stations(), _stations().assign(station="KBBB")]))
+    monkeypatch.setattr(fetch, "MAX_STATIONS_PER_CHUNK", 1)
+    monkeypatch.setattr(
+        fetch, "parse_observations", lambda *args, **kwargs: _observations(_recent())
+    )
+    calls: list[str] = []
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        calls.append(url)
+        if "KBBB" in url:
+            raise requests.exceptions.ChunkedEncodingError("truncated response")
+        return _observation_response()
+
+    monkeypatch.setattr(requests, "get", get)
+    with pytest.raises(IncompleteFetchError):
+        modal_app._reconcile_asos_data_impl(None, False, now=NOW)
+
+    assert sum("KBBB" in url for url in calls) == 6
+    assert sum("KAAA" in url for url in calls) == 1
     assert len(fake_s3.puts) == 1
     assert pd.Timestamp(_recent()) in _valid(fake_s3.put_frame())
 
@@ -1725,10 +1773,7 @@ def test_exhausted_observation_retries_publish_other_chunks_then_raise(
         calls.append(url)
         if "station=KBBB" in url:
             raise requests.exceptions.ChunkedEncodingError("IncompleteRead: truncated response")
-        response = requests.Response()
-        response.status_code = 200
-        response._content = b"station,valid,tmpf\nKAAA,2026-09-28 11:34,68\n"
-        return response
+        return _observation_response()
 
     monkeypatch.setattr(requests, "get", get)
     with pytest.raises(IncompleteFetchError, match="1/2 chunks failed"):

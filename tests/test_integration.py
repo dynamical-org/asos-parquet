@@ -64,7 +64,8 @@ class TestObservationFetching:
 
     def test_fetch_batch(self):
         """Fetch observations for multiple stations."""
-        stations = fetch_network_stations("CA_ASOS").head(3)
+        # These stations reported on the test date. IEM can reorder its live station list.
+        stations = pd.DataFrame({"station": ["LAX", "SFO", "SAN"], "state": "CA"})
         start = pd.Timestamp("2024-12-01", tz="UTC")
         end = pd.Timestamp("2024-12-02", tz="UTC")
 
