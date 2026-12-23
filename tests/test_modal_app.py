@@ -2008,7 +2008,6 @@ def test_live_station_wins_after_a_cache_create_conflict(
 ) -> None:
     response = _network_response()
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
-    fake_s3.cache = b"[]"
     _discover(fake_s3, "IA_ASOS")
     caplog.clear()
     fake_s3.cache_read_error = _client_error("AccessDenied", 403)
