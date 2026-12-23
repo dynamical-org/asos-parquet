@@ -15,7 +15,7 @@ from botocore.exceptions import ClientError
 import modal_app
 from asos_parquet import fetch, stations
 from asos_parquet.composers import ParquetPublisher
-from asos_parquet.config import ASOS_PARQUET_S3_PREFIX, OBS_S3_PREFIX
+from asos_parquet.config import ASOS_PARQUET_S3_PREFIX, OBS_S3_PREFIX, get_all_network_ids
 from asos_parquet.fetch import BulkFetchResult, IncompleteFetchError
 from asos_parquet.partitioned import DEFAULT_DATASET_PATH, LEGACY_DATASET_PATH
 from asos_parquet.reconcile import compose_partition, parse_windows
@@ -1773,7 +1773,7 @@ def test_healthy_double_rebase_publishes_after_retry_budget_expires(
     result = modal_app._update_asos_data_impl(now=NOW)
 
     assert result["status"] == "success"
-    assert discoveries == [100.0, 410.0, 720.0]
+    assert discoveries == [100.0]  # rebases reuse the list just saved
     assert attempts == 3
     assert len(recording.calls) == 1
     assert len(fake_s3.puts) == 1
@@ -1889,7 +1889,7 @@ def test_shrinking_online_list_does_not_reset_fallback_age(
         return response
 
     monkeypatch.setattr(requests, "get", get)
-    for day in (0, 1, 7, 8):
+    for day in (0, 1, 2, 3):
         caplog.clear()
         now = NOW + pd.Timedelta(days=day)
         recording.responses = [_observations((now - pd.Timedelta(hours=1)).isoformat())]
@@ -1899,7 +1899,7 @@ def test_shrinking_online_list_does_not_reset_fallback_age(
         assert set(recording.calls[-1][0]) == {"KBBB", *expected}
         assert result["status"] == ("degraded" if day > 1 or (day and rejected) else "success")
         assert any(r.levelno >= logging.ERROR for r in caplog.records) == (
-            rejected and day in (1, 8)
+            rejected and day in (1, 3)
         )
 
 
@@ -1915,7 +1915,7 @@ def test_missing_cache_allows_create_and_write_denial_does_not_stop_publication(
     _disable_retry_waits(monkeypatch)
     monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _network_response())
-    _fake_fetch(monkeypatch, _observations(_recent()))
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
     fake_s3.cache_read_error = _client_error(code, 403 if code == "AccessDenied" else 404)
     if denied:
         fake_s3.cache_write_error = _client_error("AccessDenied", 403)
@@ -1927,20 +1927,24 @@ def test_missing_cache_allows_create_and_write_denial_does_not_stop_publication(
         assert errors[0].exc_info and errors[0].exc_info[1] is fake_s3.cache_write_error
     fake_s3.cache_read_error = None
     monkeypatch.setattr(requests, "get", _station_timeout)
+    recording.responses = [_observations("2026-09-29T11:34:00Z")]
     if denied:
         with pytest.raises(IncompleteFetchError):
-            modal_app._update_asos_data_impl(now=NOW)
+            modal_app._update_asos_data_impl(now=NEXT_DAY)
     else:
-        assert modal_app._update_asos_data_impl(now=NOW)["status"] == "degraded"
+        assert modal_app._update_asos_data_impl(now=NEXT_DAY)["status"] == "degraded"
 
 
 def _station_timeout(url: str, **kwargs: Any) -> requests.Response:
     raise requests.Timeout()
 
 
-def _discover(s3: FakeS3, *networks: str) -> StationFetchResult:
+NEXT_DAY = NOW + pd.Timedelta(days=1)  # every list saved at NOW is due again
+
+
+def _discover(s3: FakeS3, *networks: str, now: pd.Timestamp = NOW) -> StationFetchResult:
     return fetch_all_stations_result(
-        list(networks), online_only=True, cache=StationCache(s3, "test-bucket", "test", NOW)
+        list(networks), online_only=True, cache=StationCache(s3, "test-bucket", "test", now)
     )
 
 
@@ -1973,7 +1977,7 @@ def test_invalid_live_metadata_cannot_displace_saved_stations(
     else:
         feature["properties"][field] = bad
     response._content = json.dumps(data).encode()
-    result = _discover(fake_s3, "IA_ASOS")
+    result = _discover(fake_s3, "IA_ASOS", now=NEXT_DAY)
     assert result.cached_networks == ("IA_ASOS",)
     assert list(result.stations.station) == ["KAAA"]
 
@@ -2020,7 +2024,7 @@ def test_live_station_wins_after_a_cache_create_conflict(
         "get",
         lambda url, **kwargs: _network_response() if "GA_ASOS" in url else _station_timeout(url),
     )
-    result = _discover(fake_s3, "IA_ASOS", "GA_ASOS")
+    result = _discover(fake_s3, "IA_ASOS", "GA_ASOS", now=NEXT_DAY)
     assert result.cached_networks == ("IA_ASOS",)
     assert list(result.stations.station) == ["KAAA"]
     assert list(result.stations.state) == ["GA"]
@@ -2033,7 +2037,9 @@ def test_fallback_does_not_require_cache_write_access(
     _discover(fake_s3, "IA_ASOS")
     fake_s3.cache_write_error = _client_error("AccessDenied", 403)
     monkeypatch.setattr(requests, "get", _station_timeout)
-    assert list(_discover(fake_s3, "IA_ASOS").stations.station) == ["KAAA"]
+    result = _discover(fake_s3, "IA_ASOS", now=NEXT_DAY)
+    assert result.cached_networks == ("IA_ASOS",)
+    assert list(result.stations.station) == ["KAAA"]
     assert not any(r.levelno >= logging.ERROR for r in caplog.records)
 
 
@@ -2098,8 +2104,8 @@ def test_timeout_after_confirmed_inactivity_degrades_without_losing_live_station
     modal_app._update_asos_data_impl(now=NOW)
     timeout = True
     caplog.clear()
-    recording.responses = [_observations(NOW.isoformat())]
-    result = modal_app._update_asos_data_impl(now=NOW + pd.Timedelta(hours=1))
+    recording.responses = [_observations("2026-09-29T11:34:00Z")]
+    result = modal_app._update_asos_data_impl(now=NEXT_DAY)
     assert result["status"] == "degraded"
     assert recording.calls[-1][0] == ["KAAA"]
     assert max(r.levelno for r in caplog.records) == logging.WARNING
@@ -2117,7 +2123,7 @@ def test_active_network_timeout_without_a_record_still_fails(
         _discover(fake_s3, "ZZ_ASOS")
         networks.append("ZZ_ASOS")
     monkeypatch.setattr(requests, "get", _station_timeout)
-    result = _discover(fake_s3, *networks)
+    result = _discover(fake_s3, *networks, now=NEXT_DAY)
     assert result.failed_networks == ("IA_ASOS",)
 
 
@@ -2180,4 +2186,202 @@ def test_failed_cache_body_read_cannot_erase_saved_stations(
         _discover(fake_s3, "IA_ASOS")
 
     monkeypatch.setattr(requests, "get", _station_timeout)
-    assert list(_discover(fake_s3, "IA_ASOS").stations.station) == ["KAAA"]
+    assert list(_discover(fake_s3, "IA_ASOS", now=NEXT_DAY).stations.station) == ["KAAA"]
+
+
+def _lookups(
+    monkeypatch: pytest.MonkeyPatch, stations_by_network: dict[str, str | None]
+) -> list[str]:
+    """Serve one station per network (None times out); returns the networks looked up."""
+    calls: list[str] = []
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        network = next(n for n in stations_by_network if f"/{n}." in url)
+        calls.append(network)
+        sid = stations_by_network[network]
+        if sid is None:
+            raise requests.Timeout()
+        response = _network_response()
+        response._content = response.content.replace(b"KAAA", sid.encode())
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    return calls
+
+
+def _saved_at(s3: FakeS3) -> dict[str, pd.Timestamp]:
+    assert s3.cache
+    return {network: pd.Timestamp(e["at"]) for network, e in json.loads(s3.cache).items()}
+
+
+def test_current_station_lists_are_reused_as_a_normal_run(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS", "GA_ASOS"])
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+    _lookups(monkeypatch, {"IA_ASOS": "KAAA", "GA_ASOS": "KBBB"})
+    modal_app._update_asos_data_impl(now=NOW)
+    # The daily reconciliation may publish newer metadata than the saved list.
+    base = fake_s3.put_frame()
+    base["name"] = "Updated"
+    buffer = io.BytesIO()
+    base.to_parquet(buffer, index=False, write_covering_bbox=True)
+    fake_s3.replace(buffer.getvalue())
+    caplog.clear()
+
+    calls = _lookups(monkeypatch, {"IA_ASOS": None, "GA_ASOS": None})
+    later = NOW + pd.Timedelta(minutes=30)
+    recording.responses = [_observations(NOW.isoformat())]
+    result = modal_app._update_asos_data_impl(now=later)
+
+    assert calls == []
+    assert result["status"] == "success"
+    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+    assert len(recording.calls) == 2
+    assert set(recording.calls[-1][0]) == {"KAAA", "KBBB"}
+    assert NOW in _valid(fake_s3.put_frame())
+    assert set(fake_s3.put_frame()["name"]) == {"Updated"}
+    assert set(_saved_at(fake_s3).values()) == {NOW}
+
+
+def test_network_without_a_saved_list_is_looked_up_immediately(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    calls = _lookups(monkeypatch, {"IA_ASOS": "KAAA", "GA_ASOS": "KBBB"})
+    _discover(fake_s3, "IA_ASOS")
+    result = _discover(fake_s3, "IA_ASOS", "GA_ASOS", now=NOW + pd.Timedelta(minutes=30))
+    assert calls == ["IA_ASOS", "GA_ASOS"]
+    assert result.reused_networks == ("IA_ASOS",)
+    assert set(result.stations.station) == {"KAAA", "KBBB"}
+
+
+def test_failed_refresh_keeps_the_old_list_and_retries_next_run(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+    _lookups(monkeypatch, {"IA_ASOS": "KAAA"})
+    modal_app._update_asos_data_impl(now=NOW)
+
+    _lookups(monkeypatch, {"IA_ASOS": None})
+    recording.responses = [_observations("2026-09-29T11:34:00Z")]
+    assert modal_app._update_asos_data_impl(now=NEXT_DAY)["status"] == "degraded"
+    assert recording.calls[-1][0] == ["KAAA"]
+    assert _saved_at(fake_s3) == {"IA_ASOS": NOW}
+
+    calls = _lookups(monkeypatch, {"IA_ASOS": "KBBB"})
+    next_run = NEXT_DAY + pd.Timedelta(minutes=30)
+    assert modal_app._update_asos_data_impl(now=next_run)["status"] == "success"
+    assert calls == ["IA_ASOS"]
+    assert recording.calls[-1][0] == ["KBBB"]
+    assert _saved_at(fake_s3) == {"IA_ASOS": next_run}
+
+
+def test_lists_saved_together_refresh_once_a_day_across_runs(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, update_path: bool
+) -> None:
+    if not update_path:
+        pytest.skip("discovery does not depend on the publisher")
+    networks = get_all_network_ids()[:8]
+    ids = {network: f"K{i:03}" for i, network in enumerate(networks)}
+    calls = _lookups(monkeypatch, ids)
+    _discover(fake_s3, *networks)
+    assert sorted(calls) == sorted(networks)
+
+    per_run = []
+    refreshed: list[str] = []
+    for run in range(1, 49):
+        calls.clear()
+        result = _discover(fake_s3, *networks, now=NOW + run * pd.Timedelta(minutes=30))
+        assert len(result.stations) == len(networks)
+        per_run.append(len(calls))
+        refreshed += calls
+    assert sorted(refreshed) == sorted(networks)
+    assert max(per_run) == 1
+
+
+def test_station_that_moved_networks_comes_from_the_newest_saved_list(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    calls = _lookups(monkeypatch, {"IA_ASOS": "KAAA", "GA_ASOS": "KAAA"})
+    _discover(fake_s3, "IA_ASOS")
+    _discover(fake_s3, "IA_ASOS", "GA_ASOS", now=NOW + pd.Timedelta(minutes=30))
+    calls.clear()
+    result = _discover(fake_s3, "IA_ASOS", "GA_ASOS", now=NOW + pd.Timedelta(hours=1))
+    assert calls == []
+    assert list(result.stations.state) == ["GA"]
+
+
+def test_daily_reconciliation_ignores_current_saved_lists(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+    _lookups(monkeypatch, {"IA_ASOS": "KAAA"})
+    modal_app._update_asos_data_impl(now=NOW)
+
+    calls = _lookups(monkeypatch, {"IA_ASOS": "KBBB"})
+    modal_app._reconcile_asos_data_impl(None, False, now=NOW)
+    assert calls == ["IA_ASOS"]
+    assert "KBBB" in recording.calls[-1][0]
+
+
+def test_shorter_list_is_looked_up_each_run_until_two_lookups_agree(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    ids = ["KAAA", "KAAB", "KAAC", "KAAD"]
+    served = ids
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        response = _network_response()
+        features = []
+        for sid in served:
+            feature = response.json()["features"][0]
+            feature["properties"]["sid"] = sid
+            features.append(feature)
+        response._content = json.dumps({"features": features}).encode()
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    _discover(fake_s3, "IA_ASOS")
+    looked_up = []
+    for run, served in enumerate([ids[:2], ids[:3], ids[:3], ids]):
+        result = _discover(fake_s3, "IA_ASOS", now=NEXT_DAY + run * pd.Timedelta(minutes=30))
+        looked_up.append(not result.reused_networks)
+        assert list(result.stations.station) == (served if looked_up[-1] else ids[:3])
+    # 2 is fewer than 4, 3 disagrees with 2, 3 agrees with 3, so the last run reuses it.
+    assert looked_up == [True, True, True, False]
+
+
+@pytest.mark.parametrize("newest_is_live", [True, False])
+def test_offline_row_in_a_newer_list_does_not_hide_an_online_station(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, newest_is_live: bool
+) -> None:
+    offline = _network_response()
+    data = offline.json()
+    data["features"].append(_network_response().json()["features"][0])
+    data["features"][0]["properties"]["online"] = False
+    data["features"][1]["properties"]["sid"] = "KBBB"
+    offline._content = json.dumps(data).encode()
+    monkeypatch.setattr(
+        requests, "get", lambda url, **kwargs: offline if "IA_ASOS" in url else _network_response()
+    )
+    _discover(fake_s3, "GA_ASOS")
+    later = NOW + pd.Timedelta(minutes=30)
+    result = _discover(fake_s3, "GA_ASOS", "IA_ASOS", now=later)
+    if not newest_is_live:
+        result = _discover(fake_s3, "GA_ASOS", "IA_ASOS", now=later + pd.Timedelta(minutes=30))
+        assert result.reused_networks == ("GA_ASOS", "IA_ASOS")
+    assert set(result.stations.station) == {"KAAA", "KBBB"}
+
+
+def test_confirmed_empty_network_is_not_looked_up_every_run(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    response = _network_response()
+    response._content = b'{"features":[]}'
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    _discover(fake_s3, "NZ__ASOS")
+    result = _discover(fake_s3, "NZ__ASOS", now=NOW + pd.Timedelta(minutes=30))
+    assert result.reused_networks == ("NZ__ASOS",)

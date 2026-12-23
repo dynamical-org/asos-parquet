@@ -38,13 +38,17 @@ Concurrency guarantee (snapshot-based):
       happens and fully reverts between two of our reads is invisible to
       snapshots and can be overwritten by our older fetch.
     - Station metadata is not merged: every attempt re-enriches the whole
-      partition from a station table discovered after that attempt's base read.
+      partition. Lists looked up in an attempt are fetched after its base read.
       Whoever wrote that base discovered before their PUT, which preceded our
       read, so our table is at least as new as theirs provided IEM's table only
       moves forward. If IEM serves an older table, scheduled runs publish it
       (fresh table wins); the manual gate rejects the metadata change.
-      On a twice-hourly discovery failure, cached IDs still get observations.
-      Published metadata takes precedence over cached values for those IDs.
+      Reconciliation looks up every list on every attempt. Twice-hourly runs
+      reuse each network's saved list until its daily refresh, and after a
+      failed refresh. Cached IDs still get observations, and published metadata
+      takes precedence over cached values for those IDs. A rebase also reuses
+      lists its earlier attempt saved, so a metadata change they carried waits
+      for the next refresh or reconciliation.
 
 Manual reconcile over explicit UTC windows ([start, end), each endpoint with a
 zone; several comma-separated windows are fetched once each and published in
@@ -723,7 +727,7 @@ def _publish_windows(
             run.cached_networks.update(station_result.cached_networks)
             if len(run.cached_networks) * 2 > len(networks):
                 logger.error(
-                    "Using cached station lists for %d of %d networks",
+                    "Station refresh failed for %d of %d networks; using cached lists",
                     len(run.cached_networks),
                     len(networks),
                 )
