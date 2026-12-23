@@ -126,6 +126,7 @@ def _compose_batch(
     observations: pd.DataFrame,
     stations: pd.DataFrame,
     timings: _Timings,
+    cached_ids: frozenset[str],
 ) -> tuple[gpd.GeoDataFrame, int, int]:
     """Compose one batch; returns the frame, base rows read and fetched rows used."""
     fetched = (
@@ -146,9 +147,7 @@ def _compose_batch(
     fetched_rows = len(fetched)
     with timings.measure("compose"):
         if existing is None or not existing.empty:
-            composed = compose_partition(
-                existing, fetched, stations, restore_retired_metadata=False
-            )
+            composed = compose_partition(existing, fetched, stations, cached_ids=cached_ids)
             if fetched.empty and not observations.empty:
                 # Whole-year merge sorts every row once anything is fetched.
                 composed = composed.sort_values(["station", "valid"]).reset_index(drop=True)
@@ -309,6 +308,8 @@ def rewrite_batched(
     year: int,
     out_dir: Path,
     target_rows: int = 1_000_000,
+    *,
+    cached_ids: frozenset[str] = frozenset(),
 ) -> BatchedRewrite:
     """Compose ``observations`` into the ``partition`` (None: missing) batch by batch.
 
@@ -339,7 +340,7 @@ def rewrite_batched(
             parts: list[Path] = []
             for number, ids in enumerate(batches):
                 composed, base_read, fetched_used = _compose_batch(
-                    partition, ids, observations, stations, timings
+                    partition, ids, observations, stations, timings, cached_ids
                 )
                 base_rows += base_read
                 fetched_rows += fetched_used

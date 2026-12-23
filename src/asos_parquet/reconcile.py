@@ -437,6 +437,7 @@ def compose_partition(
     stations: pd.DataFrame,
     *,
     restore_retired_metadata: bool = False,
+    cached_ids: frozenset[str] = frozenset(),
 ) -> gpd.GeoDataFrame:
     """Merge fetched observations into the partition and enrich with station metadata.
 
@@ -449,6 +450,15 @@ def compose_partition(
         retired = retired[~retired["station"].isin(stations["station"])]
         enrichment = pd.concat([stations, retired], ignore_index=True)
     if existing is not None and not existing.empty:
+        # A daily run or concurrent writer may have newer metadata than the cache.
+        if cached_ids:
+            known = existing.loc[
+                existing["station"].isin(cached_ids) & existing["country"].notna(),
+                ["station", *STATION_METADATA_COLUMNS],
+            ].drop_duplicates("station", keep="last")
+            enrichment = pd.concat([known, enrichment], ignore_index=True).drop_duplicates(
+                "station"
+            )
         enrichment = _text_metadata_as(existing, enrichment)
         if not observations.empty:
             observations = observations.copy()

@@ -16,6 +16,7 @@ from .config import (
 )
 from .fetch import IEM_MIN_REQUEST_INTERVAL, RequestPacer
 from .retry import RetryableResponse, RetryPolicy, call_with_retry
+from .station_cache import StationCache
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,8 @@ class StationFetchResult:
 
     stations: pd.DataFrame
     failed_networks: tuple[str, ...]
+    cached_networks: tuple[str, ...] = ()
+    cached_ids: frozenset[str] = frozenset()
 
 
 def _parse_network_id(network_id: str) -> tuple[str, str]:
@@ -76,7 +79,7 @@ def _get_network_json(url: str, network_id: str, policy: RetryPolicy) -> dict[st
 
 
 def fetch_network_stations(
-    network_id: str, *, retry_policy: RetryPolicy | None = None
+    network_id: str, *, retry_policy: RetryPolicy | None = None, require_online_flag: bool = False
 ) -> pd.DataFrame:
     """Fetch station metadata for a single ASOS network.
 
@@ -97,6 +100,9 @@ def fetch_network_stations(
 
     region_code, country = _parse_network_id(network_id)
 
+    if require_online_flag and not isinstance(data["features"], list):
+        raise ValueError("expected a station feature array")
+
     rows = []
     for feature in data["features"]:
         props = feature["properties"]
@@ -116,7 +122,7 @@ def fetch_network_stations(
                 "tzname": props.get("tzname", ""),
                 "archive_begin": props.get("archive_begin"),
                 "archive_end": props.get("archive_end"),
-                "online": props.get("online", False),
+                "online": props["online"] if require_online_flag else props.get("online", False),
             }
         )
 
@@ -147,6 +153,7 @@ def fetch_all_stations_result(
     online_only: bool = False,
     *,
     retry_policy: RetryPolicy | None = None,
+    cache: StationCache | None = None,
 ) -> StationFetchResult:
     """Fetch station metadata for ASOS networks, reporting failed networks.
 
@@ -154,6 +161,7 @@ def fetch_all_stations_result(
         networks: List of network ID strings to fetch. Defaults to US-only networks.
         online_only: If True, only return currently online stations.
         retry_policy: Opt-in bounded per-network retries; None keeps one plain GET
+        cache: Optional S3 fallback for the twice-hourly update only.
 
     Returns:
         StationFetchResult with all station metadata and the failed network IDs
@@ -161,11 +169,18 @@ def fetch_all_stations_result(
     if networks is None:
         networks = get_all_network_ids()
 
+    cached: dict[str, pd.DataFrame] = {}
+    if cache is not None:
+        cache.load()
     all_stations: list[pd.DataFrame] = []
     failed_networks: list[str] = []
 
     # Only the opt-in path passes the new keyword down.
-    network_kwargs = {"retry_policy": retry_policy} if retry_policy is not None else {}
+    network_kwargs: dict[str, Any] = (
+        {"retry_policy": retry_policy} if retry_policy is not None else {}
+    )
+    if cache is not None:
+        network_kwargs["require_online_flag"] = True
     with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_REQUESTS * 2) as executor:
         futures = {
             executor.submit(fetch_network_stations, network_id, **network_kwargs): network_id
@@ -175,11 +190,27 @@ def fetch_all_stations_result(
             network_id = futures[future]
             try:
                 df = future.result()
+                if cache is not None:
+                    cache.remember(network_id, df)
                 if not df.empty:
                     all_stations.append(df)
             except Exception as e:
                 logger.warning(f"failed to fetch {network_id} stations: {e}")
-                failed_networks.append(network_id)
+                fallback = cache.fallback(network_id) if cache is not None else None
+                if fallback is None:
+                    failed_networks.append(network_id)
+                else:
+                    cached[network_id] = fallback
+
+    if cache is not None:
+        cache.save()
+    # A station may have moved networks since the cached list was fetched.
+    live_ids = {sid for frame in all_stations for sid in frame["station"]} if cached else set()
+    cached_ids: set[str] = set()
+    for frame in cached.values():
+        frame = frame[~frame["station"].isin(live_ids)]
+        cached_ids.update(frame["station"])
+        all_stations.append(frame)
 
     failed = tuple(sorted(failed_networks))
     if not all_stations:
@@ -199,7 +230,10 @@ def fetch_all_stations_result(
         stations = stations[stations["online"] == True]  # noqa: E712
 
     return StationFetchResult(
-        stations.sort_values(["state", "station"]).reset_index(drop=True), failed
+        stations.sort_values(["state", "station"]).reset_index(drop=True),
+        failed,
+        tuple(sorted(cached)),
+        frozenset(cached_ids),
     )
 
 

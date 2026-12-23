@@ -19,6 +19,7 @@ from asos_parquet.config import ASOS_PARQUET_S3_PREFIX, OBS_S3_PREFIX
 from asos_parquet.fetch import BulkFetchResult, IncompleteFetchError
 from asos_parquet.partitioned import DEFAULT_DATASET_PATH, LEGACY_DATASET_PATH
 from asos_parquet.reconcile import compose_partition, parse_windows
+from asos_parquet.station_cache import StationCache
 from asos_parquet.stations import StationFetchResult, fetch_all_stations_result
 from modal_app import _asos_parquet_s3_prefix, _is_lifecycle_interruption
 
@@ -131,18 +132,28 @@ def _observations(
 
 
 class FakeS3:
-    """One S3 object with ETag/VersionId and IfMatch semantics."""
+    """A versioned partition and a separate conditional station cache."""
 
     def __init__(self, partition: Path) -> None:
         self.body = partition.read_bytes()
         self.etag = "etag-1"
         self.version = 1
+        self.cache: bytes | None = None
+        self.cache_version = 0
+        self.cache_read_error: ClientError | None = None
+        self.cache_write_error: ClientError | None = None
         self.gets = 0
         self.puts: list[dict[str, Any]] = []
         self.put_errors: list[Exception] = []  # raised by the next PUTs, in order
         self.concurrent_bodies: list[bytes] = []  # one lands just before each next PUT
 
     def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
+        if Key.endswith(".json"):
+            if self.cache_read_error:
+                raise self.cache_read_error
+            if self.cache is None:
+                raise _client_error("NoSuchKey", 404)
+            return {"Body": io.BytesIO(self.cache), "ETag": f"cache-{self.cache_version}"}
         self.gets += 1
         return {
             "Body": io.BytesIO(self.body),
@@ -158,7 +169,20 @@ class FakeS3:
         self.body = body
         self.etag = f"etag-{self.version}"
 
-    def put_object(self, *, Bucket: str, Key: str, Body: Any, IfMatch: str) -> dict[str, str]:
+    def put_object(
+        self, *, Bucket: str, Key: str, Body: Any, IfMatch: str = "", IfNoneMatch: str = ""
+    ) -> dict[str, str]:
+        if Key.endswith(".json"):
+            if self.cache_write_error:
+                raise self.cache_write_error
+            if self.cache is None:
+                if IfNoneMatch != "*" or IfMatch:
+                    raise _client_error("PreconditionFailed", 412)
+            elif IfMatch != f"cache-{self.cache_version}" or IfNoneMatch:
+                raise _client_error("PreconditionFailed", 412)
+            self.cache_version += 1
+            self.cache = Body
+            return {}
         body = Body.read()
         self.puts.append({"Key": Key, "IfMatch": IfMatch, "body": body})
         if self.concurrent_bodies:
@@ -419,7 +443,7 @@ def test_station_discovery_reports_failed_networks(monkeypatch: pytest.MonkeyPat
 
 
 def test_update_publishes_then_fails_when_a_network_is_missing(
-    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(stations, "fetch_network_stations", _flaky_network_stations)
     monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS", "ZZ_ASOS"])
@@ -429,6 +453,7 @@ def test_update_publishes_then_fails_when_a_network_is_missing(
         modal_app._update_asos_data_impl(now=NOW)
 
     assert len(fake_s3.puts) == 1
+    assert any(r.levelno >= logging.ERROR for r in caplog.records)
 
 
 def test_conflict_rebases_three_way_without_refetching(
@@ -1733,6 +1758,8 @@ def test_healthy_double_rebase_publishes_after_retry_budget_expires(
 
     def put(**kwargs: Any) -> dict[str, str]:
         nonlocal attempts
+        if kwargs["Key"].endswith(".json"):
+            return original_put(**kwargs)
         attempts += 1
         if attempts < 3:
             clock[0] += 310.0
@@ -1783,3 +1810,270 @@ def test_exhausted_observation_retries_publish_other_chunks_then_raise(
     assert sum("station=KAAA" in url for url in calls) == 1
     assert len(fake_s3.puts) == 1
     assert pd.Timestamp(_recent()) in _valid(fake_s3.put_frame())
+
+
+@pytest.mark.parametrize("failure", ["timeout", "empty", "malformed"])
+def test_failed_discovery_keeps_stations_without_rolling_back_metadata(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    networks = ["GA_ASOS", "OK_ASOS", "RI_ASOS", "WY_ASOS", "CA_NT_ASOS", "IA_ASOS"]
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: networks)
+    broken = False
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        index = next(i for i, network in enumerate(networks) if network in url)
+        response = _network_response()
+        data = response.json()
+        if index:
+            data["features"][0]["properties"]["sid"] = f"KAA{index}"
+        if broken and "IA_ASOS" not in url:
+            if failure == "timeout":
+                raise requests.Timeout()
+            if failure == "empty":
+                data["features"] = []
+            else:
+                data["features"][0]["properties"]["sid"] = ""
+        response._content = json.dumps(data).encode()
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+    modal_app._update_asos_data_impl(now=NOW)
+    # A daily reconciliation could have published a newer name in the meantime.
+    base = fake_s3.put_frame()
+    base["name"] = "Updated"
+    buffer = io.BytesIO()
+    base.to_parquet(buffer, index=False, write_covering_bbox=True)
+    fake_s3.replace(buffer.getvalue())
+    broken = True
+    for days in (1, 8):
+        caplog.clear()
+        now = NOW + pd.Timedelta(days=days)
+        recording.responses = [_observations((now - pd.Timedelta(hours=1)).isoformat())]
+        result = modal_app._update_asos_data_impl(now=now)
+        assert result["status"] == "degraded"
+        assert set(recording.calls[-1][0]) == {"KAAA", "KAA1", "KAA2", "KAA3", "KAA4", "KAA5"}
+        assert set(fake_s3.put_frame()["name"]) == {"Updated"}
+        assert any(r.levelno >= logging.ERROR for r in caplog.records)  # Five of six cached.
+        failure = "timeout"
+
+
+@pytest.mark.parametrize("remaining", [None, 0, 1, 2])
+def test_shrinking_online_list_does_not_reset_fallback_age(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: FakeS3,
+    caplog: pytest.LogCaptureFixture,
+    remaining: int | None,
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS", "GA_ASOS"])
+    ids = ["KAAA", "KAAB", "KAAC", "KAAD"]
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        response = _network_response()
+        features = []
+        if "IA_ASOS" in url and day > 1:
+            raise requests.Timeout()
+        if "IA_ASOS" in url and day == 1 and remaining is None:
+            response._content = b'{"features": []}'
+            return response
+        for i, sid in enumerate(ids if "IA_ASOS" in url else ["KBBB"]):
+            feature = response.json()["features"][0]
+            feature["properties"].update(
+                sid=sid, online=day != 1 or sid == "KBBB" or i < (remaining or 0)
+            )
+            features.append(feature)
+        response._content = json.dumps({"features": features}).encode()
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    for day in (0, 1, 7, 8):
+        caplog.clear()
+        now = NOW + pd.Timedelta(days=day)
+        recording.responses = [_observations((now - pd.Timedelta(hours=1)).isoformat())]
+        result = modal_app._update_asos_data_impl(now=now)
+        rejected = remaining is None or remaining < 2
+        expected = ids if not day or rejected else ids[:remaining]
+        assert set(recording.calls[-1][0]) == {"KBBB", *expected}
+        assert result["status"] == ("degraded" if day > 1 or (day and rejected) else "success")
+        assert any(r.levelno >= logging.ERROR for r in caplog.records) == (
+            rejected and day in (1, 8)
+        )
+
+
+@pytest.mark.parametrize("code", ["NotFound", "AccessDenied"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_missing_cache_allows_create_and_write_denial_does_not_stop_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: FakeS3,
+    caplog: pytest.LogCaptureFixture,
+    code: str,
+    denied: bool,
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _network_response())
+    _fake_fetch(monkeypatch, _observations(_recent()))
+    fake_s3.cache_read_error = _client_error(code, 403 if code == "AccessDenied" else 404)
+    if denied:
+        fake_s3.cache_write_error = _client_error("AccessDenied", 403)
+    assert modal_app._update_asos_data_impl(now=NOW)["status"] == "success"
+    assert pd.Timestamp(_recent()) in _valid(fake_s3.put_frame())
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert bool(errors) == denied
+    if denied:
+        assert errors[0].exc_info and errors[0].exc_info[1] is fake_s3.cache_write_error
+    fake_s3.cache_read_error = None
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    if denied:
+        with pytest.raises(IncompleteFetchError):
+            modal_app._update_asos_data_impl(now=NOW)
+    else:
+        assert modal_app._update_asos_data_impl(now=NOW)["status"] == "degraded"
+
+
+def _station_timeout(url: str, **kwargs: Any) -> requests.Response:
+    raise requests.Timeout()
+
+
+def _discover(s3: FakeS3, *networks: str) -> StationFetchResult:
+    return fetch_all_stations_result(
+        list(networks), online_only=True, cache=StationCache(s3, "test-bucket", "test", NOW)
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("online", 1),
+        ("online", None),
+        ("sname", " "),
+        ("county", 1),
+        ("elevation", "x"),
+        ("longitude", 181),
+        ("latitude", -91),
+    ],
+)
+def test_invalid_live_metadata_cannot_displace_saved_stations(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, field: str, bad: Any
+) -> None:
+    response = _network_response()
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    _discover(fake_s3, "IA_ASOS")
+    data = response.json()
+    feature = data["features"][0]
+    feature["properties"]["sid"] = "KBBB"
+    if field in ("longitude", "latitude"):
+        feature["geometry"]["coordinates"][int(field == "latitude")] = bad
+    elif bad is None:
+        del feature["properties"][field]
+        data["features"].append(response.json()["features"][0])
+    else:
+        feature["properties"][field] = bad
+    response._content = json.dumps(data).encode()
+    result = _discover(fake_s3, "IA_ASOS")
+    assert result.cached_networks == ("IA_ASOS",)
+    assert list(result.stations.station) == ["KAAA"]
+
+
+@pytest.mark.parametrize("damage", ["offline", "blank", "undated", "future"])
+def test_unusable_saved_list_cannot_mask_an_outage(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture, damage: str
+) -> None:
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _network_response())
+    _discover(fake_s3, "IA_ASOS")
+    assert fake_s3.cache
+    data = json.loads(fake_s3.cache)
+    entry = data["IA_ASOS"]
+    if damage == "offline":
+        entry["rows"][0]["online"] = False
+    elif damage == "blank":
+        entry["rows"][0]["station"] = ""
+    else:
+        entry["at"] = "NaT" if damage == "undated" else (NOW + pd.Timedelta(days=1)).isoformat()
+    fake_s3.cache = json.dumps(data).encode()
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    result = _discover(fake_s3, "IA_ASOS")
+    assert any(r.levelno >= logging.ERROR for r in caplog.records)
+    if damage == "future":
+        assert list(result.stations.station) == ["KAAA"]
+    else:
+        assert result.failed_networks == ("IA_ASOS",)
+
+
+def test_live_station_wins_after_a_cache_create_conflict(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    response = _network_response()
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    fake_s3.cache = b"[]"
+    _discover(fake_s3, "IA_ASOS")
+    caplog.clear()
+    fake_s3.cache_read_error = _client_error("AccessDenied", 403)
+    response._content = response.content.replace(b"KAAA", b"KBBB")
+    assert list(_discover(fake_s3, "IA_ASOS").stations.station) == ["KBBB"]
+    assert any(r.levelno >= logging.ERROR for r in caplog.records)
+    fake_s3.cache_read_error = None
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda url, **kwargs: _network_response() if "GA_ASOS" in url else _station_timeout(url),
+    )
+    result = _discover(fake_s3, "IA_ASOS", "GA_ASOS")
+    assert result.cached_networks == ("IA_ASOS",)
+    assert list(result.stations.station) == ["KAAA"]
+    assert list(result.stations.state) == ["GA"]
+
+
+def test_fallback_does_not_require_cache_write_access(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _network_response())
+    _discover(fake_s3, "IA_ASOS")
+    fake_s3.cache_write_error = _client_error("AccessDenied", 403)
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    assert list(_discover(fake_s3, "IA_ASOS").stations.station) == ["KAAA"]
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+
+def test_inactive_networks_do_not_fail_first_or_later_updates(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    networks = ["IA_ASOS", "CA_NL_ASOS", "NZ__ASOS", "ZZ_ASOS"]
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: networks)
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        response = _network_response()
+        if "ZZ_ASOS" in url:
+            response._content = response.content.replace(b"true", b"false").replace(
+                b"KAAA", b"KBBB"
+            )
+        elif "IA_ASOS" not in url:
+            response._content = b'{"type":"FeatureCollection","features":[],"count":0}'
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    for day in (0, 1, 9):
+        now = NOW + pd.Timedelta(days=day)
+        recording.responses = [_observations((now - pd.Timedelta(hours=1)).isoformat())]
+        assert modal_app._update_asos_data_impl(now=now)["status"] == "success"
+        assert recording.calls[-1][0] == ["KAAA"]
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    result = _discover(fake_s3, *networks)
+    assert result.cached_networks == ("IA_ASOS",)
+    assert set(result.failed_networks) == set(networks[1:])
+
+
+@pytest.mark.parametrize("body", [b"{}", b'{"features":{}}', b'{"features":""}'])
+def test_malformed_features_cannot_pass_as_an_inactive_network(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, body: bytes
+) -> None:
+    response = _network_response()
+    response._content = body
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    assert _discover(fake_s3, "IA_ASOS").failed_networks == ("IA_ASOS",)
