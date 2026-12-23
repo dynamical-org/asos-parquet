@@ -147,9 +147,17 @@ configured in `obs.py` / `modal_app.py`:
   overrunning run in addition to raised exceptions. The scheduled daily
   reconcile checks in to a separate `asos-parquet-reconcile` monitor; manual
   reconciles do not check in.
-- **Loud failures** — a run fails when any fetch chunk or station network
-  fails, or when it fetches zero observations. Scheduled runs still publish
-  what they fetched before failing.
+- **Station discovery** — the twice-hourly update saves each successful network
+  list with its UTC timestamp in `<ASOS_S3_PREFIX>/_stations/v1.json`. It uses
+  a conditional write so overlapping runs cannot overwrite a concurrent refresh.
+  A timeout, empty list or malformed response falls back to that network’s last
+  good list. The run logs the network and age and returns `degraded` on recovery.
+  Lists older than seven days still work but trigger a Sentry error. A stale list
+  can miss new stations or request retired ones. Published station metadata wins
+  over cached values. Daily and manual reconciliation always use live lists.
+- **Loud failures** — an unrecovered network failure (including a missing cache),
+  a failed observation chunk or zero observations fails the run. Scheduled runs
+  still publish what they fetched before failing.
 - **Coverage check** — after publishing, a run logs an error when a recent hour
   has fewer than 50% of the usual number of US stations. This is advisory: it
   does not fail the run.

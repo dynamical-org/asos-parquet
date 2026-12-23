@@ -137,12 +137,17 @@ class FakeS3:
         self.body = partition.read_bytes()
         self.etag = "etag-1"
         self.version = 1
+        self.cache: bytes | None = None
         self.gets = 0
         self.puts: list[dict[str, Any]] = []
         self.put_errors: list[Exception] = []  # raised by the next PUTs, in order
         self.concurrent_bodies: list[bytes] = []  # one lands just before each next PUT
 
     def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
+        if Key.endswith(".json"):
+            if self.cache is None:
+                raise _client_error("NoSuchKey", 404)
+            return {"Body": io.BytesIO(self.cache), "ETag": "cache"}
         self.gets += 1
         return {
             "Body": io.BytesIO(self.body),
@@ -158,7 +163,12 @@ class FakeS3:
         self.body = body
         self.etag = f"etag-{self.version}"
 
-    def put_object(self, *, Bucket: str, Key: str, Body: Any, IfMatch: str) -> dict[str, str]:
+    def put_object(
+        self, *, Bucket: str, Key: str, Body: Any, IfMatch: str = "", IfNoneMatch: str = ""
+    ) -> dict[str, str]:
+        if Key.endswith(".json"):
+            self.cache = Body
+            return {}
         body = Body.read()
         self.puts.append({"Key": Key, "IfMatch": IfMatch, "body": body})
         if self.concurrent_bodies:
@@ -419,7 +429,7 @@ def test_station_discovery_reports_failed_networks(monkeypatch: pytest.MonkeyPat
 
 
 def test_update_publishes_then_fails_when_a_network_is_missing(
-    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(stations, "fetch_network_stations", _flaky_network_stations)
     monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS", "ZZ_ASOS"])
@@ -429,6 +439,7 @@ def test_update_publishes_then_fails_when_a_network_is_missing(
         modal_app._update_asos_data_impl(now=NOW)
 
     assert len(fake_s3.puts) == 1
+    assert any(r.levelno >= logging.ERROR for r in caplog.records)
 
 
 def test_conflict_rebases_three_way_without_refetching(
@@ -1733,6 +1744,8 @@ def test_healthy_double_rebase_publishes_after_retry_budget_expires(
 
     def put(**kwargs: Any) -> dict[str, str]:
         nonlocal attempts
+        if kwargs["Key"].endswith(".json"):
+            return original_put(**kwargs)
         attempts += 1
         if attempts < 3:
             clock[0] += 310.0
@@ -1783,3 +1796,50 @@ def test_exhausted_observation_retries_publish_other_chunks_then_raise(
     assert sum("station=KAAA" in url for url in calls) == 1
     assert len(fake_s3.puts) == 1
     assert pd.Timestamp(_recent()) in _valid(fake_s3.put_frame())
+
+
+@pytest.mark.parametrize("failure", ["timeout", "empty", "malformed"])
+def test_failed_discovery_keeps_stations_without_rolling_back_metadata(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, failure: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    networks = ["GA_ASOS", "OK_ASOS", "RI_ASOS", "WY_ASOS", "CA_NT_ASOS", "IA_ASOS"]
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: networks)
+    broken = False
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        index = next(i for i, network in enumerate(networks) if network in url)
+        response = _network_response()
+        data = response.json()
+        if index:
+            data["features"][0]["properties"]["sid"] = f"KAA{index}"
+        if broken and "IA_ASOS" not in url:
+            if failure == "timeout":
+                raise requests.Timeout()
+            if failure == "empty":
+                data["features"] = []
+            else:
+                data["features"][0]["properties"]["sid"] = ""
+        response._content = json.dumps(data).encode()
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+    modal_app._update_asos_data_impl(now=NOW)
+    # A daily reconciliation could have published a newer name in the meantime.
+    base = fake_s3.put_frame()
+    base["name"] = "Updated"
+    buffer = io.BytesIO()
+    base.to_parquet(buffer, index=False, write_covering_bbox=True)
+    fake_s3.replace(buffer.getvalue())
+    broken = True
+    for days in (1, 8):
+        caplog.clear()
+        now = NOW + pd.Timedelta(days=days)
+        recording.responses = [_observations((now - pd.Timedelta(hours=1)).isoformat())]
+        result = modal_app._update_asos_data_impl(now=now)
+        assert result["status"] == "degraded"
+        assert set(recording.calls[-1][0]) == {"KAAA", "KAA1", "KAA2", "KAA3", "KAA4", "KAA5"}
+        assert set(fake_s3.put_frame()["name"]) == {"Updated"}
+        assert any(r.levelno >= logging.ERROR for r in caplog.records) == (days > 7)
+        failure = "timeout"

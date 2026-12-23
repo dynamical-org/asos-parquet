@@ -43,6 +43,8 @@ Concurrency guarantee (snapshot-based):
       read, so our table is at least as new as theirs provided IEM's table only
       moves forward. If IEM serves an older table, scheduled runs publish it
       (fresh table wins); the manual gate rejects the metadata change.
+      On a twice-hourly discovery failure, cached IDs still get observations.
+      Published metadata takes precedence over cached values for those IDs.
 
 Manual reconcile over explicit UTC windows ([start, end), each endpoint with a
 zone; several comma-separated windows are fetched once each and published in
@@ -405,7 +407,8 @@ def _publish_scheduled(
         logger.error("ASOS publish failed for another year partition", exc_info=error)
     if failures:
         raise failures[0]
-    return {"status": "success", "partitions": results}
+    status = "degraded" if any(r["status"] == "degraded" for r in results) else "success"
+    return {"status": status, "partitions": results}
 
 
 @dataclass(frozen=True)
@@ -509,6 +512,7 @@ class _FetchedRun:
     base_fingerprint: Any = None  # window_fingerprint of attempt 1's base: the merge base
     withheld: Any = None  # cumulative Withheld across rebases; keys never un-withheld
     failed_networks: set[str] = field(default_factory=set)
+    cached_networks: set[str] = field(default_factory=set)
     networks: int = 0
     attempt_seconds: list[float] = field(default_factory=list)
 
@@ -585,6 +589,7 @@ def _publish_windows(
     )
     from asos_parquet.retry import bulk_retry_policy, metadata_retry_policy
     from asos_parquet.station_aliases import retired_station_metadata
+    from asos_parquet.station_cache import StationCache
     from asos_parquet.stations import fetch_all_stations_result
 
     s3_bucket = os.environ.get("ASOS_S3_BUCKET")
@@ -635,6 +640,7 @@ def _publish_windows(
         observations: "pd.DataFrame",
         online: "pd.DataFrame",
         withheld: Any,
+        cached_ids: frozenset[str],
     ) -> _Published:
         """Steps 6-8 without the full frame: batched rewrite, window checks, PUT."""
         rewrite = rewrite_batched(
@@ -643,6 +649,7 @@ def _publish_windows(
             online,
             year,
             work / f"candidate-{attempt}",
+            cached_ids=cached_ids,
         )
         del observations
         output_path = rewrite.path
@@ -703,13 +710,17 @@ def _publish_windows(
             # Step 2: Station metadata, every attempt and AFTER the base read. Whoever
             # wrote the base we read discovered before their PUT, which precedes our
             # GET, so (if IEM's table only moves forward) our table is at least as
-            # new as theirs; anyone publishing after our GET makes our PUT 412.
+            # new as theirs for live networks. Cached IDs keep base metadata.
+            # Anyone publishing after our GET makes our PUT 412.
             networks = get_all_network_ids()
             logger.info(f"Fetching station metadata for {len(networks)} networks...")
+            if not manual and not reconcile and not restore_retired_metadata:
+                metadata_options["cache"] = StationCache(s3, s3_bucket, prefix, now)
             station_result = fetch_all_stations_result(
                 networks=networks, online_only=True, **metadata_options
             )
             online = station_result.stations
+            run.cached_networks.update(station_result.cached_networks)
             failed_networks = station_result.failed_networks
             run.failed_networks.update(failed_networks)
             run.networks = len(networks)
@@ -781,13 +792,16 @@ def _publish_windows(
                 )
 
             if bounded:
-                return publish_bounded(attempt, work, base, observations, online, withheld)
+                return publish_bounded(
+                    attempt, work, base, observations, online, withheld, station_result.cached_ids
+                )
             # Step 6: Compose against this exact base
             candidate = compose_partition(
                 existing,
                 observations,
                 online,  # enrichment: existing-only IDs in the fetch set have no metadata
                 restore_retired_metadata=restore_retired_metadata,
+                cached_ids=station_result.cached_ids,
             )
             del observations
             logger.info(f"Merged data: {len(candidate):,} total records")
@@ -913,9 +927,10 @@ def _publish_windows(
             f"First failures: {'; '.join(failures[:6])}"
         )
 
-    logger.info(f"ASOS {mode} complete")
+    status = "degraded" if run.cached_networks else "success"
+    logger.info(f"ASOS {mode} complete ({status})")
     return {
-        "status": "success",
+        "status": status,
         "year": year,
         "windows": [str(window) for window in windows],
         "observations": observations,
