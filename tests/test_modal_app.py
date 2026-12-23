@@ -2065,8 +2065,61 @@ def test_inactive_networks_do_not_fail_first_or_later_updates(
         assert not any(r.levelno >= logging.ERROR for r in caplog.records)
     monkeypatch.setattr(requests, "get", _station_timeout)
     result = _discover(fake_s3, *networks)
-    assert result.cached_networks == ("IA_ASOS",)
-    assert set(result.failed_networks) == set(networks[1:])
+    assert set(result.cached_networks) == set(networks)
+    assert not result.failed_networks
+    assert list(result.stations.station) == ["KAAA"]
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_timeout_after_confirmed_inactivity_degrades_without_losing_live_stations(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_s3: FakeS3,
+    caplog: pytest.LogCaptureFixture,
+    offline: bool,
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    networks = ["IA_ASOS", "ZZ_ASOS"]
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: networks)
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+    timeout = False
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        response = _network_response()
+        if "ZZ_ASOS" in url:
+            if timeout:
+                raise requests.Timeout()
+            response._content = (
+                response.content.replace(b"true", b"false").replace(b"KAAA", b"KBBB")
+                if offline
+                else b'{"features":[]}'
+            )
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    modal_app._update_asos_data_impl(now=NOW)
+    timeout = True
+    caplog.clear()
+    recording.responses = [_observations(NOW.isoformat())]
+    result = modal_app._update_asos_data_impl(now=NOW + pd.Timedelta(hours=1))
+    assert result["status"] == "degraded"
+    assert recording.calls[-1][0] == ["KAAA"]
+    assert max(r.levelno for r in caplog.records) == logging.WARNING
+
+
+@pytest.mark.parametrize("with_inactive", [False, True])
+def test_active_network_timeout_without_a_record_still_fails(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, with_inactive: bool
+) -> None:
+    networks = ["IA_ASOS"]
+    if with_inactive:
+        response = _network_response()
+        response._content = b'{"features":[]}'
+        monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+        _discover(fake_s3, "ZZ_ASOS")
+        networks.append("ZZ_ASOS")
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    result = _discover(fake_s3, *networks)
+    assert result.failed_networks == ("IA_ASOS",)
 
 
 @pytest.mark.parametrize("body", [b"{}", b'{"features":{}}', b'{"features":""}'])

@@ -152,9 +152,10 @@ configured in `obs.py` / `modal_app.py`:
   a conditional write so overlapping runs cannot overwrite a concurrent refresh.
   After a write conflict, the next run refreshes the lists. A response with
   fewer than half the previous online stations triggers an error and fallback.
-  With no usable saved list, a valid empty or all-offline network is skipped
-  without saving it. Otherwise an empty list, timeout or malformed response
-  triggers fallback to that network’s last good list.
+  With no usable saved list, a valid empty or all-offline response saves a
+  dated confirmation that the network has no online stations. It never replaces
+  a list with online stations. A timeout or malformed response falls back to
+  the saved list or confirmation.
   The run logs the network and age and returns `degraded` on recovery.
   Using saved lists for more than half the networks triggers a Sentry error.
   So does using a list older than seven days or dated in the future. A stale list
@@ -232,8 +233,8 @@ while the live list has fewer than half as many distinct online station IDs.
 3. Write the edited copy to the same key with `If-Match` set to the original
    ETag. On a 412, read the latest object and reassess before editing again.
    Never delete the shared object.
-4. Check the next twice-hourly run. It should save the new list if it has
-   online stations or skip a valid inactive network. Until a list is saved,
+4. Check the next twice-hourly run. It should save the new list or confirm
+   that the network is inactive. Until either is saved,
    a failed request for that network will fail the update.
 
 ### Other problems

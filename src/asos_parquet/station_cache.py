@@ -59,6 +59,8 @@ class StationCache:
         age = self.now - pd.Timestamp(entry["at"])
         if pd.isna(age):
             raise ValueError("missing timestamp")
+        if entry.get("confirmed_empty") is True and entry["rows"] == []:
+            return pd.DataFrame(), age
         frame = pd.DataFrame(entry["rows"])
         _validate(frame)
         if not frame["online"].any():
@@ -73,18 +75,18 @@ class StationCache:
         # Empty networks can be legitimate. Only a usable prior list implies a loss.
         try:
             saved, _ = self._saved(network)
-            previous = saved.loc[saved["online"], "station"].nunique()
+            previous = 0 if saved.empty else saved.loc[saved["online"], "station"].nunique()
         except (KeyError, TypeError, ValueError):
             previous = 0
         if 2 * online < previous:
             logger.error("%s dropped from %d to %d online stations", network, previous, online)
             raise ValueError("lost more than half the online stations")
-        if not online:
-            return
-        self.entries[network] = {
-            "at": self.now.isoformat(),
-            "rows": json.loads(frame.to_json(orient="records", double_precision=15)),
-        }
+        entry: dict[str, Any] = {"at": self.now.isoformat()}
+        if online:
+            entry["rows"] = json.loads(frame.to_json(orient="records", double_precision=15))
+        else:
+            entry.update(confirmed_empty=True, rows=[])
+        self.entries[network] = entry
         self.dirty = True
 
     def fallback(self, network: str) -> pd.DataFrame | None:
