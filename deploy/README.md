@@ -159,6 +159,8 @@ configured in `obs.py` / `modal_app.py`:
   other. After a write conflict, the next run refreshes the lists still due.
   A response with
   fewer than half the previous online stations triggers an error and fallback.
+  A smaller drop is saved with a warning, and the network is looked up on every
+  run until two lookups in a row return the same online stations.
   A valid empty or all-offline response saves a dated confirmation only if
   the network has no entry or already has a valid confirmation. Only a live
   list with online stations can replace a damaged entry.
@@ -167,7 +169,7 @@ configured in `obs.py` / `modal_app.py`:
   The run logs the failed refresh with the network and age and returns
   `degraded` on recovery. Failed refreshes for more than half the networks
   trigger a Sentry error.
-  So does using a list older than seven days or dated in the future. A stale list
+  So does using a list older than two days or dated in the future. A stale list
   can miss new stations or request retired ones. A new station can take about a
   day to appear; the daily reconciliation fetches its last 72 hours. Published
   station metadata wins
@@ -231,7 +233,7 @@ January 1 separately.
 
 ### Reset a confirmed station list change
 
-Seven days is an alert threshold only. An update keeps using the saved list
+Two days is an alert threshold only. An update keeps using the saved list
 while the live list has fewer than half as many distinct online station IDs.
 
 1. Check the network in the alert against repeated successful responses from

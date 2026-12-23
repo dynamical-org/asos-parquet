@@ -216,15 +216,19 @@ def fetch_all_stations_result(
 
     if cache is not None:
         cache.save()
+
+    def claimed(frame: pd.DataFrame) -> pd.Series:
+        return frame.loc[frame["online"], "station"] if online_only else frame["station"]
+
     # A station may have moved networks since a list was saved: the newest list wins.
-    seen_ids = {sid for frame in all_stations for sid in frame["station"]} if saved else set()
+    seen_ids = {sid for frame in all_stations for sid in claimed(frame)} if saved else set()
     cached_ids: set[str] = set()
     for frame, _ in sorted(saved.values(), key=lambda entry: entry[1]):
         if frame.empty:
             continue
         frame = frame[~frame["station"].isin(seen_ids)]
         cached_ids.update(frame["station"])
-        seen_ids.update(frame["station"])
+        seen_ids.update(claimed(frame))
         all_stations.append(frame)
 
     failed = tuple(sorted(failed_networks))

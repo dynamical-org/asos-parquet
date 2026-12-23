@@ -11,6 +11,10 @@ from botocore.exceptions import ClientError
 logger = logging.getLogger(__name__)
 
 
+def _online_ids(frame: pd.DataFrame) -> set[str]:
+    return set() if frame.empty else set(frame.loc[frame["online"], "station"])
+
+
 def _validate(frame: pd.DataFrame) -> None:
     if frame["online"].dtype != bool:
         raise ValueError("invalid online flags")
@@ -68,19 +72,20 @@ class StationCache:
         return frame, age
 
     def remember(self, network: str, frame: pd.DataFrame) -> None:
-        online = 0
         if not frame.empty:
             _validate(frame)
-            online = frame.loc[frame["online"], "station"].nunique()
+        ids = _online_ids(frame)
+        online = len(ids)
+        previous_ids: set[str] = set()
         try:
             saved, _ = self._saved(network)
         except Exception:
             # Only live online stations can replace an unreadable entry.
             if not online and network in self.entries:
                 raise
-            previous = 0
         else:
-            previous = 0 if saved.empty else saved.loc[saved["online"], "station"].nunique()
+            previous_ids = _online_ids(saved)
+        previous = len(previous_ids)
         if 2 * online < previous:
             logger.error("%s dropped from %d to %d online stations", network, previous, online)
             raise ValueError("lost more than half the online stations")
@@ -89,6 +94,15 @@ class StationCache:
             entry["rows"] = json.loads(frame.to_json(orient="records", double_precision=15))
         else:
             entry.update(confirmed_empty=True, rows=[])
+        rechecking = previous_ids and self.entries[network].get("recheck")
+        if online < previous or (rechecking and ids != previous_ids):
+            logger.warning(
+                "%s went from %d to %d online stations; checking again next run",
+                network,
+                previous,
+                online,
+            )
+            entry["recheck"] = True
         self.entries[network] = entry
         self.dirty = True
 
@@ -98,12 +112,15 @@ class StationCache:
         """The saved list and its age, or None once a live lookup is due.
 
         A list is due from ``refresh_at`` (time after 00:00 UTC) each day until a
-        lookup succeeds. Missing, damaged and future-dated entries are always due.
+        lookup succeeds. Missing, damaged and future-dated entries are always due, and
+        so is a list that lost online stations until two lookups in a row agree.
         """
         try:
             frame, age = self._saved(network)
         except Exception:
             return None  # fallback() reports it if the live lookup fails too
+        if self.entries[network].get("recheck"):
+            return None
         last_due = (self.now - refresh_at).floor("D") + refresh_at
         if age < pd.Timedelta(0) or age > self.now - last_due:
             return None
@@ -116,7 +133,7 @@ class StationCache:
         except Exception as error:
             logger.error("No usable station cache for %s: %s", network, error)
             return None
-        log = logger.warning if pd.Timedelta(0) <= age <= pd.Timedelta(days=7) else logger.error
+        log = logger.warning if pd.Timedelta(0) <= age <= pd.Timedelta(days=2) else logger.error
         log("Refresh failed; using cached stations for %s, age %s", network, age)
         return frame, age
 
