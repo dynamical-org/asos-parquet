@@ -1859,12 +1859,12 @@ def test_failed_discovery_keeps_stations_without_rolling_back_metadata(
         failure = "timeout"
 
 
-@pytest.mark.parametrize("remaining", [0, 1, 2])
+@pytest.mark.parametrize("remaining", [None, 0, 1, 2])
 def test_shrinking_online_list_does_not_reset_fallback_age(
     monkeypatch: pytest.MonkeyPatch,
     fake_s3: FakeS3,
     caplog: pytest.LogCaptureFixture,
-    remaining: int,
+    remaining: int | None,
 ) -> None:
     _disable_retry_waits(monkeypatch)
     monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS", "GA_ASOS"])
@@ -1876,9 +1876,14 @@ def test_shrinking_online_list_does_not_reset_fallback_age(
         features = []
         if "IA_ASOS" in url and day > 1:
             raise requests.Timeout()
+        if "IA_ASOS" in url and day == 1 and remaining is None:
+            response._content = b'{"features": []}'
+            return response
         for i, sid in enumerate(ids if "IA_ASOS" in url else ["KBBB"]):
             feature = response.json()["features"][0]
-            feature["properties"].update(sid=sid, online=day != 1 or sid == "KBBB" or i < remaining)
+            feature["properties"].update(
+                sid=sid, online=day != 1 or sid == "KBBB" or i < (remaining or 0)
+            )
             features.append(feature)
         response._content = json.dumps({"features": features}).encode()
         return response
@@ -1889,7 +1894,7 @@ def test_shrinking_online_list_does_not_reset_fallback_age(
         now = NOW + pd.Timedelta(days=day)
         recording.responses = [_observations((now - pd.Timedelta(hours=1)).isoformat())]
         result = modal_app._update_asos_data_impl(now=now)
-        rejected = remaining < 2
+        rejected = remaining is None or remaining < 2
         expected = ids if not day or rejected else ids[:remaining]
         assert set(recording.calls[-1][0]) == {"KBBB", *expected}
         assert result["status"] == ("degraded" if day > 1 or (day and rejected) else "success")
@@ -2031,3 +2036,44 @@ def test_fallback_does_not_require_cache_write_access(
     monkeypatch.setattr(requests, "get", _station_timeout)
     assert list(_discover(fake_s3, "IA_ASOS").stations.station) == ["KAAA"]
     assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+
+def test_inactive_networks_do_not_fail_first_or_later_updates(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    networks = ["IA_ASOS", "CA_NL_ASOS", "NZ__ASOS", "ZZ_ASOS"]
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: networks)
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        response = _network_response()
+        if "ZZ_ASOS" in url:
+            response._content = response.content.replace(b"true", b"false").replace(
+                b"KAAA", b"KBBB"
+            )
+        elif "IA_ASOS" not in url:
+            response._content = b'{"type":"FeatureCollection","features":[],"count":0}'
+        return response
+
+    monkeypatch.setattr(requests, "get", get)
+    for day in (0, 1, 9):
+        now = NOW + pd.Timedelta(days=day)
+        recording.responses = [_observations((now - pd.Timedelta(hours=1)).isoformat())]
+        assert modal_app._update_asos_data_impl(now=now)["status"] == "success"
+        assert recording.calls[-1][0] == ["KAAA"]
+        assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    result = _discover(fake_s3, *networks)
+    assert result.cached_networks == ("IA_ASOS",)
+    assert set(result.failed_networks) == set(networks[1:])
+
+
+@pytest.mark.parametrize("body", [b"{}", b'{"features":{}}', b'{"features":""}'])
+def test_malformed_features_cannot_pass_as_an_inactive_network(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, body: bytes
+) -> None:
+    response = _network_response()
+    response._content = body
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    assert _discover(fake_s3, "IA_ASOS").failed_networks == ("IA_ASOS",)

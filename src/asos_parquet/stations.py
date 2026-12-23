@@ -100,6 +100,9 @@ def fetch_network_stations(
 
     region_code, country = _parse_network_id(network_id)
 
+    if require_online_flag and not isinstance(data["features"], list):
+        raise ValueError("expected a station feature array")
+
     rows = []
     for feature in data["features"]:
         props = feature["properties"]

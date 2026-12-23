@@ -152,8 +152,10 @@ configured in `obs.py` / `modal_app.py`:
   a conditional write so overlapping runs cannot overwrite a concurrent refresh.
   After a write conflict, the next run refreshes the lists. A response with
   fewer than half the previous online stations triggers an error and fallback.
-  A timeout, empty list or malformed response falls back to that network’s last
-  good list. The run logs the network and age and returns `degraded` on recovery.
+  With no usable saved list, a valid empty or all-offline network is skipped
+  without saving it. Otherwise an empty list, timeout or malformed response
+  triggers fallback to that network’s last good list.
+  The run logs the network and age and returns `degraded` on recovery.
   Using saved lists for more than half the networks triggers a Sentry error.
   So does using a list older than seven days or dated in the future. A stale list
   can miss new stations or request retired ones. Published station metadata wins
@@ -213,6 +215,28 @@ Manual reconcile windows must still fit one year; reconcile each side of
 January 1 separately.
 
 ## Troubleshooting
+
+### Reset a confirmed station list change
+
+Seven days is an alert threshold only. An update keeps using the saved list
+while the live list has fewer than half as many distinct online station IDs.
+
+1. Check the network in the alert against repeated successful responses from
+   `https://mesonet.agron.iastate.edu/geojson/network/<NETWORK_ID>.geojson`.
+   Compare distinct `properties.sid` values where `properties.online` is true
+   with the saved online IDs. Confirm retirements or transfers with IEM before
+   resetting a network. A truncated response can look like a real contraction.
+2. Download `<ASOS_S3_PREFIX>/_stations/v1.json` from the configured bucket and
+   keep the original bytes and ETag from that GET. Remove only the affected
+   top-level network key from a copy. Verify all other entries are unchanged.
+3. Write the edited copy to the same key with `If-Match` set to the original
+   ETag. On a 412, read the latest object and reassess before editing again.
+   Never delete the shared object.
+4. Check the next twice-hourly run. It should save the new list if it has
+   online stations or skip a valid inactive network. Until a list is saved,
+   a failed request for that network will fail the update.
+
+### Other problems
 
 **Function timing out:**
 - Check Modal logs for the specific error

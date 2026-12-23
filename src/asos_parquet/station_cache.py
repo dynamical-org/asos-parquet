@@ -12,8 +12,8 @@ logger = logging.getLogger(__name__)
 
 
 def _validate(frame: pd.DataFrame) -> None:
-    if frame.empty or not frame["online"].map(lambda x: isinstance(x, bool)).all():
-        raise ValueError("empty list or invalid online flags")
+    if frame["online"].dtype != bool:
+        raise ValueError("invalid online flags")
     for column in ("station", "name"):
         if not frame[column].map(lambda x: isinstance(x, str) and bool(x.strip())).all():
             raise ValueError(f"invalid {column}")
@@ -54,21 +54,33 @@ class StationCache:
         except Exception:
             logger.exception("Cannot load station cache")
 
-    def remember(self, network: str, frame: pd.DataFrame) -> None:
+    def _saved(self, network: str) -> tuple[pd.DataFrame, pd.Timedelta]:
+        entry = self.entries[network]
+        age = self.now - pd.Timestamp(entry["at"])
+        if pd.isna(age):
+            raise ValueError("missing timestamp")
+        frame = pd.DataFrame(entry["rows"])
         _validate(frame)
-        # Compare usable IDs, not feature counts. Old entries can include offline rows.
-        online = frame.loc[frame["online"], "station"].nunique()
+        if not frame["online"].any():
+            raise ValueError("no cached online stations")
+        return frame, age
+
+    def remember(self, network: str, frame: pd.DataFrame) -> None:
+        online = 0
+        if not frame.empty:
+            _validate(frame)
+            online = frame.loc[frame["online"], "station"].nunique()
+        # Empty networks can be legitimate. Only a usable prior list implies a loss.
         try:
-            previous = {
-                row["station"] for row in self.entries[network]["rows"] if row["online"] is True
-            }
-        except (KeyError, TypeError):
-            previous = set()
-        if 2 * online < len(previous):
-            logger.error("%s dropped from %d to %d online stations", network, len(previous), online)
+            saved, _ = self._saved(network)
+            previous = saved.loc[saved["online"], "station"].nunique()
+        except (KeyError, TypeError, ValueError):
+            previous = 0
+        if 2 * online < previous:
+            logger.error("%s dropped from %d to %d online stations", network, previous, online)
             raise ValueError("lost more than half the online stations")
         if not online:
-            raise ValueError("no online stations")
+            return
         self.entries[network] = {
             "at": self.now.isoformat(),
             "rows": json.loads(frame.to_json(orient="records", double_precision=15)),
@@ -77,14 +89,7 @@ class StationCache:
 
     def fallback(self, network: str) -> pd.DataFrame | None:
         try:
-            entry = self.entries[network]
-            age = self.now - pd.Timestamp(entry["at"])
-            if pd.isna(age):
-                raise ValueError("missing timestamp")
-            frame = pd.DataFrame(entry["rows"])
-            _validate(frame)
-            if not frame["online"].any():
-                raise ValueError("no cached online stations")
+            frame, age = self._saved(network)
         except Exception as error:
             logger.error("No usable station cache for %s: %s", network, error)
             return None
