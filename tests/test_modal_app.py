@@ -2133,15 +2133,19 @@ def test_malformed_features_cannot_pass_as_an_inactive_network(
 
 
 @pytest.mark.parametrize("offline", [False, True])
-def test_inactive_response_cannot_erase_stations_with_a_missing_timestamp(
-    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, offline: bool
+@pytest.mark.parametrize("missing", ["at", "county"])
+def test_inactive_response_cannot_replace_a_damaged_station_list(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, offline: bool, missing: str
 ) -> None:
     response = _network_response()
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
     _discover(fake_s3, "IA_ASOS")
     assert fake_s3.cache
     data = json.loads(fake_s3.cache)
-    del data["IA_ASOS"]["at"]
+    if missing == "at":
+        del data["IA_ASOS"]["at"]
+    else:
+        del data["IA_ASOS"]["rows"][0]["county"]
     fake_s3.cache = json.dumps(data).encode()
 
     response._content = (

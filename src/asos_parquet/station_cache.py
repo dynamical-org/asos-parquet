@@ -54,27 +54,33 @@ class StationCache:
         except Exception:
             logger.exception("Cannot load station cache")
 
-    def _saved_rows(self, network: str) -> pd.DataFrame:
+    def _saved(self, network: str) -> tuple[pd.DataFrame, pd.Timedelta]:
         entry = self.entries[network]
+        age = self.now - pd.Timestamp(entry["at"])
+        if pd.isna(age):
+            raise ValueError("missing timestamp")
         if entry["rows"] == [] and entry.get("confirmed_empty") is True:
-            return pd.DataFrame()
+            return pd.DataFrame(), age
         frame = pd.DataFrame(entry["rows"])
         _validate(frame)
         if not frame["online"].any():
             raise ValueError("no cached online stations")
-        return frame
+        return frame, age
 
     def remember(self, network: str, frame: pd.DataFrame) -> None:
         online = 0
         if not frame.empty:
             _validate(frame)
             online = frame.loc[frame["online"], "station"].nunique()
-        # A damaged timestamp prevents fallback but does not invalidate the station count.
         try:
-            saved = self._saved_rows(network)
-            previous = 0 if saved.empty else saved.loc[saved["online"], "station"].nunique()
-        except (KeyError, TypeError, ValueError):
+            saved, _ = self._saved(network)
+        except Exception:
+            # Only live online stations can replace an unreadable entry.
+            if not online and network in self.entries:
+                raise
             previous = 0
+        else:
+            previous = 0 if saved.empty else saved.loc[saved["online"], "station"].nunique()
         if 2 * online < previous:
             logger.error("%s dropped from %d to %d online stations", network, previous, online)
             raise ValueError("lost more than half the online stations")
@@ -88,10 +94,7 @@ class StationCache:
 
     def fallback(self, network: str) -> pd.DataFrame | None:
         try:
-            frame = self._saved_rows(network)
-            age = self.now - pd.Timestamp(self.entries[network]["at"])
-            if pd.isna(age):
-                raise ValueError("missing timestamp")
+            frame, age = self._saved(network)
         except Exception as error:
             logger.error("No usable station cache for %s: %s", network, error)
             return None
