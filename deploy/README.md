@@ -152,10 +152,11 @@ configured in `obs.py` / `modal_app.py`:
   a conditional write so overlapping runs cannot overwrite a concurrent refresh.
   After a write conflict, the next run refreshes the lists. A response with
   fewer than half the previous online stations triggers an error and fallback.
-  With no usable saved list, a valid empty or all-offline response saves a
+  With no saved online stations, a valid empty or all-offline response saves a
   dated confirmation that the network has no online stations. It never replaces
-  a list with online stations. A timeout or malformed response falls back to
-  the saved list or confirmation.
+  a list with online stations, even if its timestamp is missing or invalid.
+  A timeout or malformed response falls back to the saved list or
+  confirmation only if it has a valid timestamp.
   The run logs the network and age and returns `degraded` on recovery.
   Using saved lists for more than half the networks triggers a Sentry error.
   So does using a list older than seven days or dated in the future. A stale list

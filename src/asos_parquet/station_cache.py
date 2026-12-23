@@ -54,27 +54,24 @@ class StationCache:
         except Exception:
             logger.exception("Cannot load station cache")
 
-    def _saved(self, network: str) -> tuple[pd.DataFrame, pd.Timedelta]:
+    def _saved_rows(self, network: str) -> pd.DataFrame:
         entry = self.entries[network]
-        age = self.now - pd.Timestamp(entry["at"])
-        if pd.isna(age):
-            raise ValueError("missing timestamp")
-        if entry.get("confirmed_empty") is True and entry["rows"] == []:
-            return pd.DataFrame(), age
+        if entry["rows"] == [] and entry.get("confirmed_empty") is True:
+            return pd.DataFrame()
         frame = pd.DataFrame(entry["rows"])
         _validate(frame)
         if not frame["online"].any():
             raise ValueError("no cached online stations")
-        return frame, age
+        return frame
 
     def remember(self, network: str, frame: pd.DataFrame) -> None:
         online = 0
         if not frame.empty:
             _validate(frame)
             online = frame.loc[frame["online"], "station"].nunique()
-        # Empty networks can be legitimate. Only a usable prior list implies a loss.
+        # A damaged timestamp prevents fallback but does not invalidate the station count.
         try:
-            saved, _ = self._saved(network)
+            saved = self._saved_rows(network)
             previous = 0 if saved.empty else saved.loc[saved["online"], "station"].nunique()
         except (KeyError, TypeError, ValueError):
             previous = 0
@@ -91,7 +88,10 @@ class StationCache:
 
     def fallback(self, network: str) -> pd.DataFrame | None:
         try:
-            frame, age = self._saved(network)
+            frame = self._saved_rows(network)
+            age = self.now - pd.Timestamp(self.entries[network]["at"])
+            if pd.isna(age):
+                raise ValueError("missing timestamp")
         except Exception as error:
             logger.error("No usable station cache for %s: %s", network, error)
             return None

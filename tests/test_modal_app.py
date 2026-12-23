@@ -2130,3 +2130,29 @@ def test_malformed_features_cannot_pass_as_an_inactive_network(
     response._content = body
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
     assert _discover(fake_s3, "IA_ASOS").failed_networks == ("IA_ASOS",)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_inactive_response_cannot_erase_stations_with_a_missing_timestamp(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, offline: bool
+) -> None:
+    response = _network_response()
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    _discover(fake_s3, "IA_ASOS")
+    assert fake_s3.cache
+    data = json.loads(fake_s3.cache)
+    del data["IA_ASOS"]["at"]
+    fake_s3.cache = json.dumps(data).encode()
+
+    response._content = (
+        response.content.replace(b"true", b"false") if offline else b'{"features":[]}'
+    )
+    inactive = _discover(fake_s3, "IA_ASOS")
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    assert _discover(fake_s3, "IA_ASOS").failed_networks == ("IA_ASOS",)
+    assert inactive.failed_networks == ("IA_ASOS",)
+
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _network_response())
+    _discover(fake_s3, "IA_ASOS")
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    assert list(_discover(fake_s3, "IA_ASOS").stations.station) == ["KAAA"]
