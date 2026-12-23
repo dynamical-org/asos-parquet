@@ -148,19 +148,29 @@ configured in `obs.py` / `modal_app.py`:
   reconcile checks in to a separate `asos-parquet-reconcile` monitor; manual
   reconciles do not check in.
 - **Station discovery** — the twice-hourly update saves each successful network
-  list with its UTC timestamp in `<ASOS_S3_PREFIX>/_stations/v1.json`. It uses
-  a conditional write so overlapping runs cannot overwrite a concurrent refresh.
-  After a write conflict, the next run refreshes the lists. A response with
+  list with its UTC timestamp in `<ASOS_S3_PREFIX>/_stations/v1.json` and reuses
+  it for about a day. Each network has its own refresh time, spread evenly over
+  the day, so a normal run looks up one or two networks. A network without a
+  usable saved list is looked up on every run until one is saved. A failed
+  refresh keeps the old list and its timestamp, and the next run tries again.
+  Reusing a current list is normal: the run logs how many were reused and how
+  many were due, and returns `success`. Observations are fetched on every run.
+  Refreshes use a conditional write so overlapping runs cannot overwrite each
+  other. After a write conflict, the next run refreshes the lists still due.
+  A response with
   fewer than half the previous online stations triggers an error and fallback.
   A valid empty or all-offline response saves a dated confirmation only if
   the network has no entry or already has a valid confirmation. Only a live
   list with online stations can replace a damaged entry.
   A timeout or malformed response falls back to the saved list or
   confirmation only if it has a valid timestamp.
-  The run logs the network and age and returns `degraded` on recovery.
-  Using saved lists for more than half the networks triggers a Sentry error.
+  The run logs the failed refresh with the network and age and returns
+  `degraded` on recovery. Failed refreshes for more than half the networks
+  trigger a Sentry error.
   So does using a list older than seven days or dated in the future. A stale list
-  can miss new stations or request retired ones. Published station metadata wins
+  can miss new stations or request retired ones. A new station can take about a
+  day to appear; the daily reconciliation fetches its last 72 hours. Published
+  station metadata wins
   over cached values. Daily and manual reconciliation always use live lists.
 - **Loud failures** — an unrecovered network failure (including a missing cache),
   a failed observation chunk or zero observations fails the run. Scheduled runs
@@ -183,7 +193,8 @@ calls.
 The Modal function runs at :20 and :50 each hour and:
 
 1. Downloads current year partition from S3 (if exists)
-2. Fetches recent observations from Iowa Mesonet (last 6 hours)
+2. Refreshes the station lists that are due and fetches recent observations from
+   Iowa Mesonet (last 6 hours)
 3. Merges new data with existing, deduplicating on (station, timestamp) and keeping the newest fetch
 4. Uploads updated partition back to S3 with a conditional PUT
 
@@ -234,7 +245,8 @@ while the live list has fewer than half as many distinct online station IDs.
 3. Write the edited copy to the same key with `If-Match` set to the original
    ETag. On a 412, read the latest object and reassess before editing again.
    Never delete the shared object.
-4. Check the next twice-hourly run. It should save the new list or confirm
+4. Check the next twice-hourly run. It looks the network up straight away and
+   should save the new list or confirm
    that the network is inactive. Until either is saved,
    a failed request for that network will fail the update.
 

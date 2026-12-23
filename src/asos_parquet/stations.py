@@ -30,7 +30,8 @@ class StationFetchResult:
 
     stations: pd.DataFrame
     failed_networks: tuple[str, ...]
-    cached_networks: tuple[str, ...] = ()
+    cached_networks: tuple[str, ...] = ()  # lookup failed; the saved list was used instead
+    reused_networks: tuple[str, ...] = ()  # saved list still current; no lookup
     cached_ids: frozenset[str] = frozenset()
 
 
@@ -161,7 +162,8 @@ def fetch_all_stations_result(
         networks: List of network ID strings to fetch. Defaults to US-only networks.
         online_only: If True, only return currently online stations.
         retry_policy: Opt-in bounded per-network retries; None keeps one plain GET
-        cache: Optional S3 fallback for the twice-hourly update only.
+        cache: Optional saved lists for the twice-hourly update only. Each is reused
+            until its daily refresh is due, and is the fallback if that lookup fails.
 
     Returns:
         StationFetchResult with all station metadata and the failed network IDs
@@ -169,9 +171,17 @@ def fetch_all_stations_result(
     if networks is None:
         networks = get_all_network_ids()
 
-    cached: dict[str, pd.DataFrame] = {}
+    saved: dict[str, tuple[pd.DataFrame, pd.Timedelta]] = {}
     if cache is not None:
         cache.load()
+        # Spread the refreshes evenly over the day by position in the network list.
+        for index, network_id in enumerate(networks):
+            entry = cache.reuse(network_id, pd.Timedelta(days=1) * index / len(networks))
+            if entry is not None:
+                saved[network_id] = entry
+        logger.info(f"Reusing {len(saved)} saved station lists, {len(networks) - len(saved)} due")
+    reused = tuple(sorted(saved))
+    cached_networks: list[str] = []
     all_stations: list[pd.DataFrame] = []
     failed_networks: list[str] = []
 
@@ -185,6 +195,7 @@ def fetch_all_stations_result(
         futures = {
             executor.submit(fetch_network_stations, network_id, **network_kwargs): network_id
             for network_id in networks
+            if network_id not in saved
         }
         for future in as_completed(futures):
             network_id = futures[future]
@@ -200,23 +211,26 @@ def fetch_all_stations_result(
                 if fallback is None:
                     failed_networks.append(network_id)
                 else:
-                    cached[network_id] = fallback
+                    saved[network_id] = fallback
+                    cached_networks.append(network_id)
 
     if cache is not None:
         cache.save()
-    # A station may have moved networks since the cached list was fetched.
-    live_ids = {sid for frame in all_stations for sid in frame["station"]} if cached else set()
+    # A station may have moved networks since a list was saved: the newest list wins.
+    seen_ids = {sid for frame in all_stations for sid in frame["station"]} if saved else set()
     cached_ids: set[str] = set()
-    for frame in cached.values():
+    for frame, _ in sorted(saved.values(), key=lambda entry: entry[1]):
         if frame.empty:
             continue
-        frame = frame[~frame["station"].isin(live_ids)]
+        frame = frame[~frame["station"].isin(seen_ids)]
         cached_ids.update(frame["station"])
+        seen_ids.update(frame["station"])
         all_stations.append(frame)
 
     failed = tuple(sorted(failed_networks))
+    cached = tuple(sorted(cached_networks))
     if not all_stations:
-        return StationFetchResult(pd.DataFrame(), failed, tuple(sorted(cached)))
+        return StationFetchResult(pd.DataFrame(), failed, cached, reused)
 
     stations = pd.concat(all_stations, ignore_index=True)
 
@@ -234,7 +248,8 @@ def fetch_all_stations_result(
     return StationFetchResult(
         stations.sort_values(["state", "station"]).reset_index(drop=True),
         failed,
-        tuple(sorted(cached)),
+        cached,
+        reused,
         frozenset(cached_ids),
     )
 

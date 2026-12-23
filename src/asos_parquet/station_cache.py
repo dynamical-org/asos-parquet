@@ -1,4 +1,4 @@
-"""Last successful IEM station lists for the twice-hourly publisher."""
+"""Saved IEM station lists for the twice-hourly publisher, each refreshed about daily."""
 
 import json
 import logging
@@ -92,15 +92,33 @@ class StationCache:
         self.entries[network] = entry
         self.dirty = True
 
-    def fallback(self, network: str) -> pd.DataFrame | None:
+    def reuse(
+        self, network: str, refresh_at: pd.Timedelta
+    ) -> tuple[pd.DataFrame, pd.Timedelta] | None:
+        """The saved list and its age, or None once a live lookup is due.
+
+        A list is due from ``refresh_at`` (time after 00:00 UTC) each day until a
+        lookup succeeds. Missing, damaged and future-dated entries are always due.
+        """
+        try:
+            frame, age = self._saved(network)
+        except Exception:
+            return None  # fallback() reports it if the live lookup fails too
+        last_due = (self.now - refresh_at).floor("D") + refresh_at
+        if age < pd.Timedelta(0) or age > self.now - last_due:
+            return None
+        return frame, age
+
+    def fallback(self, network: str) -> tuple[pd.DataFrame, pd.Timedelta] | None:
+        """The saved list and its age after a failed lookup, however old it is."""
         try:
             frame, age = self._saved(network)
         except Exception as error:
             logger.error("No usable station cache for %s: %s", network, error)
             return None
         log = logger.warning if pd.Timedelta(0) <= age <= pd.Timedelta(days=7) else logger.error
-        log("Using cached stations for %s, age %s", network, age)
-        return frame
+        log("Refresh failed; using cached stations for %s, age %s", network, age)
+        return frame, age
 
     def save(self) -> None:
         if not self.dirty or not self.condition:
