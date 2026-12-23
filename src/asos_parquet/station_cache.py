@@ -41,10 +41,10 @@ class StationCache:
     def load(self) -> None:
         try:
             response = self.s3.get_object(**self.location)
-            self.condition = {"IfMatch": response["ETag"]}
             entries = json.loads(response["Body"].read())
             if not isinstance(entries, dict):
                 raise ValueError("invalid station cache")
+            self.condition = {"IfMatch": response["ETag"]}
             self.entries = entries
         except ClientError as error:
             if error.response["Error"]["Code"] in ("NoSuchKey", "404", "NotFound", "AccessDenied"):

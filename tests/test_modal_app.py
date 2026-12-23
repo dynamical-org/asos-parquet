@@ -2160,3 +2160,25 @@ def test_inactive_response_cannot_replace_a_damaged_station_list(
     _discover(fake_s3, "IA_ASOS")
     monkeypatch.setattr(requests, "get", _station_timeout)
     assert list(_discover(fake_s3, "IA_ASOS").stations.station) == ["KAAA"]
+
+
+def test_failed_cache_body_read_cannot_erase_saved_stations(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    response = _network_response()
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    _discover(fake_s3, "IA_ASOS")
+    get_object = fake_s3.get_object
+
+    def interrupted(**kwargs: Any) -> dict[str, Any]:
+        result = get_object(**kwargs)
+        result["Body"].close()
+        return result
+
+    response._content = b'{"features":[]}'
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_s3, "get_object", interrupted)
+        _discover(fake_s3, "IA_ASOS")
+
+    monkeypatch.setattr(requests, "get", _station_timeout)
+    assert list(_discover(fake_s3, "IA_ASOS").stations.station) == ["KAAA"]
