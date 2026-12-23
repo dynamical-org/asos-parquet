@@ -47,7 +47,7 @@ class StationCache:
                 raise ValueError("invalid station cache")
             self.entries = entries
         except ClientError as error:
-            if error.response["Error"]["Code"] in ("NoSuchKey", "404"):
+            if error.response["Error"]["Code"] in ("NoSuchKey", "404", "NotFound", "AccessDenied"):
                 self.condition = {"IfNoneMatch": "*"}
             else:
                 logger.exception("Cannot read station cache")
@@ -56,6 +56,19 @@ class StationCache:
 
     def remember(self, network: str, frame: pd.DataFrame) -> None:
         _validate(frame)
+        # Compare usable IDs, not feature counts. Old entries can include offline rows.
+        online = frame.loc[frame["online"], "station"].nunique()
+        try:
+            previous = {
+                row["station"] for row in self.entries[network]["rows"] if row["online"] is True
+            }
+        except (KeyError, TypeError):
+            previous = set()
+        if 2 * online < len(previous):
+            logger.error("%s dropped from %d to %d online stations", network, len(previous), online)
+            raise ValueError("lost more than half the online stations")
+        if not online:
+            raise ValueError("no online stations")
         self.entries[network] = {
             "at": self.now.isoformat(),
             "rows": json.loads(frame.to_json(orient="records", double_precision=15)),
@@ -70,10 +83,12 @@ class StationCache:
                 raise ValueError("missing timestamp")
             frame = pd.DataFrame(entry["rows"])
             _validate(frame)
+            if not frame["online"].any():
+                raise ValueError("no cached online stations")
         except Exception as error:
             logger.error("No usable station cache for %s: %s", network, error)
             return None
-        log = logger.error if age > pd.Timedelta(days=7) else logger.warning
+        log = logger.warning if pd.Timedelta(0) <= age <= pd.Timedelta(days=7) else logger.error
         log("Using cached stations for %s, age %s", network, age)
         return frame
 

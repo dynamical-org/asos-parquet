@@ -150,9 +150,12 @@ configured in `obs.py` / `modal_app.py`:
 - **Station discovery** — the twice-hourly update saves each successful network
   list with its UTC timestamp in `<ASOS_S3_PREFIX>/_stations/v1.json`. It uses
   a conditional write so overlapping runs cannot overwrite a concurrent refresh.
+  After a write conflict, the next run refreshes the lists. A response with
+  fewer than half the previous online stations triggers an error and fallback.
   A timeout, empty list or malformed response falls back to that network’s last
   good list. The run logs the network and age and returns `degraded` on recovery.
-  Lists older than seven days still work but trigger a Sentry error. A stale list
+  Using saved lists for more than half the networks triggers a Sentry error.
+  So does using a list older than seven days or dated in the future. A stale list
   can miss new stations or request retired ones. Published station metadata wins
   over cached values. Daily and manual reconciliation always use live lists.
 - **Loud failures** — an unrecovered network failure (including a missing cache),

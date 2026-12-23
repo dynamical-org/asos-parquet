@@ -721,6 +721,12 @@ def _publish_windows(
             )
             online = station_result.stations
             run.cached_networks.update(station_result.cached_networks)
+            if len(run.cached_networks) * 2 > len(networks):
+                logger.error(
+                    "Using cached station lists for %d of %d networks",
+                    len(run.cached_networks),
+                    len(networks),
+                )
             failed_networks = station_result.failed_networks
             run.failed_networks.update(failed_networks)
             run.networks = len(networks)
