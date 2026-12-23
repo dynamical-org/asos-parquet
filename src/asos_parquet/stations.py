@@ -208,13 +208,15 @@ def fetch_all_stations_result(
     live_ids = {sid for frame in all_stations for sid in frame["station"]} if cached else set()
     cached_ids: set[str] = set()
     for frame in cached.values():
+        if frame.empty:
+            continue
         frame = frame[~frame["station"].isin(live_ids)]
         cached_ids.update(frame["station"])
         all_stations.append(frame)
 
     failed = tuple(sorted(failed_networks))
     if not all_stations:
-        return StationFetchResult(pd.DataFrame(), failed)
+        return StationFetchResult(pd.DataFrame(), failed, tuple(sorted(cached)))
 
     stations = pd.concat(all_stations, ignore_index=True)
 
