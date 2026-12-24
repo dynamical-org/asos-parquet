@@ -101,6 +101,8 @@ class RetryPolicy:
     read_timeout: float
     pace_first_attempt: bool  # False: only retries go through the pacer
     jitter: Callable[[], float] = random.random  # uniform 0–1 s added to each delay
+    # Delay before one attempt beyond max_attempts if every failure was a connect timeout.
+    connect_timeout_delay: float | None = None
 
     def first_timeout(self) -> tuple[float, float]:
         """(connect, read) socket timeouts for a first attempt: never clamped."""
@@ -128,7 +130,10 @@ def metadata_retry_policy(deadline: Deadline) -> RetryPolicy:
 
 
 def bulk_retry_policy(deadline: Deadline) -> RetryPolicy:
-    """Bulk observation GETs: 6 attempts, every attempt paced (first ones without deadline)."""
+    """Bulk observation GETs: 6 attempts, every attempt paced (first ones without deadline).
+
+    A chunk that only ever timed out connecting gets a 7th attempt about 30 s later.
+    """
     return RetryPolicy(
         deadline=deadline,
         max_attempts=6,
@@ -137,6 +142,7 @@ def bulk_retry_policy(deadline: Deadline) -> RetryPolicy:
         connect_timeout=5.0,
         read_timeout=300.0,
         pace_first_attempt=True,
+        connect_timeout_delay=30.0,
     )
 
 
@@ -220,7 +226,8 @@ def call_with_retry(
 
     The first attempt always runs with full socket timeouts (paced without a
     deadline if ``pace_first_attempt``). Raises RetryExhausted after
-    ``max_attempts`` retryable failures, and DeadlineExceeded when a retry (or
+    ``max_attempts`` retryable failures (one more with ``connect_timeout_delay``
+    if all were connect timeouts), and DeadlineExceeded when a retry (or
     the wait before it) cannot start before the deadline. Both chain the last
     underlying error.
     """
@@ -229,8 +236,9 @@ def call_with_retry(
     first_error: str | None = None
     last_error: BaseException | None = None
     last_description: str | None = None
+    never_connected = True
 
-    for attempt in range(1, limit + 1):
+    for attempt in range(1, limit + 2):  # +1: the late attempt after connect timeouts
         if attempt == 1:
             if policy.pace_first_attempt:
                 pacer.wait(deadline=None)
@@ -264,6 +272,12 @@ def call_with_retry(
             kind, description = classified
             first_error = first_error or description
             last_error, last_description = error, description
+            never_connected = never_connected and isinstance(error, requests.ConnectTimeout)
+            late_delay = None
+            if attempt == policy.max_attempts and never_connected:
+                late_delay = policy.connect_timeout_delay
+            if late_delay is not None:
+                limit += 1
             failure = (
                 f"{label}: attempt {attempt}/{limit} failed ({description}) after {elapsed:.1f}s"
             )
@@ -273,7 +287,8 @@ def call_with_retry(
                 raise RetryExhausted(f"{description} after {attempt} attempts") from error
 
             delays = policy.throttle_delays if kind == "throttle" else policy.transient_delays
-            delay = delays[attempt - 1] + policy.jitter()
+            delay = delays[attempt - 1] if late_delay is None else late_delay
+            delay += policy.jitter()
             retry_after = None
             if isinstance(error, requests.HTTPError):
                 retry_after = retry_after_seconds(error.response)
