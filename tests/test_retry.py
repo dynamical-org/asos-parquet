@@ -197,6 +197,50 @@ def test_bulk_exhaustion_caps_at_six_attempts_with_short_backoff(
     assert caplog.records[-1].retry_event == "exhausted"
 
 
+def test_chunk_that_never_connected_gets_one_late_attempt(
+    monkeypatch: pytest.MonkeyPatch, clock: FakeClock, pacers: dict[str, RecordingPacer]
+) -> None:
+    get = ScriptedGet(*[requests.ConnectTimeout("connect timed out")] * 6, FakeResponse(CSV))
+    patch_get(monkeypatch, get)
+    policy = bulk(clock)
+    chunks = pd.DataFrame({"station": ["KJFK"]})
+
+    result = fetch_observations_bulk_result(
+        chunks, START, END, show_progress=False, retry_policy=policy
+    )
+
+    assert result.errors == ()
+    assert len(result.observations) == 4
+    assert clock.sleeps == [2.5, 4.5, 8.5, 10.5, 10.5, 30.5]
+    assert pacers["bulk"].deadlines == [None, *[policy.deadline] * 6]
+
+
+@pytest.mark.parametrize(
+    ("other", "budget", "calls"),
+    [
+        (requests.ConnectTimeout("connect timed out"), SCHEDULED_ADMISSION_BUDGET, 7),
+        (requests.ReadTimeout("read timed out"), SCHEDULED_ADMISSION_BUDGET, 6),
+        (requests.ConnectionError("reset"), SCHEDULED_ADMISSION_BUDGET, 6),
+        (requests.ConnectTimeout("connect timed out"), 60, 6),
+    ],
+    ids=["still-down", "one-read-timeout", "one-reset", "past-deadline"],
+)
+def test_late_attempt_is_single_and_only_for_connect_timeouts_within_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: FakeClock,
+    other: Exception,
+    budget: float,
+    calls: int,
+) -> None:
+    get = ScriptedGet(other, requests.ConnectTimeout("connect timed out"))
+    patch_get(monkeypatch, get)
+
+    _, df, error = fetch_bulk_chunk(["KJFK"], START, END, retry_policy=bulk(clock, budget))
+
+    assert df is None and error is not None
+    assert len(get.calls) == calls
+
+
 def test_bulk_rate_limit_keeps_existing_throttle_backoff(
     monkeypatch: pytest.MonkeyPatch, clock: FakeClock
 ) -> None:
