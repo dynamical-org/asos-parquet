@@ -50,6 +50,7 @@ files = ["src/asos_parquet/canonical.py", "src/asos_parquet/contracts.py", "test
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-v --tb=short"
+markers = ["live_iem: fetches live data from the Iowa Environmental Mesonet"]
 
 [dependency-groups]
 dev = [
