@@ -2348,6 +2348,92 @@ def test_daily_timeout_keeps_saved_station_absent_from_partition(
     assert "KBBB" in set(fake_s3.put_frame()["station"])
 
 
+@pytest.mark.parametrize("missing_flag", [False, True])
+def test_daily_malformed_offline_row_does_not_hide_new_station(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, missing_flag: bool
+) -> None:
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
+    response = _network_response()
+    offline, new = (response.json()["features"][0] for _ in range(2))
+    offline["properties"].update(online=False, sname="")
+    if missing_flag:
+        del offline["properties"]["online"]
+    new["properties"]["sid"] = "KNEW"
+    response._content = json.dumps({"features": [offline, new]}).encode()
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    recording = _fake_fetch(monkeypatch, _observations(_recent(), station="KNEW"))
+
+    result = modal_app._reconcile_asos_data_impl(None, False, now=NOW)
+
+    assert result["status"] == "success"
+    assert "KNEW" in recording.calls[0][0]
+    assert "KNEW" in set(fake_s3.put_frame()["station"])
+
+
+def test_daily_list_shrinking_by_over_half_still_includes_new_station(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
+    response = _network_response()
+    features = [response.json()["features"][0] for _ in range(3)]
+    for feature, sid in zip(features, ["KAAA", "KBBB", "KCCC"], strict=True):
+        feature["properties"]["sid"] = sid
+    response._content = json.dumps({"features": features}).encode()
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: response)
+    _discover(fake_s3, "IA_ASOS")
+    _lookups(monkeypatch, {"IA_ASOS": "KNEW"})
+    recording = _fake_fetch(monkeypatch, _observations(_recent(), station="KNEW"))
+
+    result = modal_app._reconcile_asos_data_impl(None, False, now=NOW)
+
+    assert result["status"] == "success"
+    assert set(recording.calls[0][0]) == {"KAAA", "KNEW"}
+    assert "KNEW" in set(fake_s3.put_frame()["station"])
+
+
+def test_daily_rebase_accepts_list_saved_since_start_without_age_alert(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3, caplog: pytest.LogCaptureFixture
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
+    later = NOW + pd.Timedelta(minutes=15)
+    monkeypatch.setattr(modal_app, "_utc_now", lambda now: later if now is None else now)
+    fake_s3.concurrent_bodies = [fake_s3.body]
+    _lookups(monkeypatch, {"IA_ASOS": "KAAA"})
+    _discover(fake_s3, "IA_ASOS", now=later)
+
+    def get(url: str, **kwargs: Any) -> requests.Response:
+        if fake_s3.puts:
+            raise requests.Timeout()
+        return _network_response()
+
+    monkeypatch.setattr(requests, "get", get)
+    _fake_fetch(monkeypatch, _observations(_recent()))
+    result = modal_app._reconcile_asos_data_impl(None, False, now=NOW)
+
+    assert result["status"] == "degraded"
+    assert not any(
+        r.name == "asos_parquet.station_cache" and r.levelno >= logging.ERROR
+        for r in caplog.records
+    )
+
+
+def test_manual_timeout_refuses_even_a_current_saved_list(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
+    _lookups(monkeypatch, {"IA_ASOS": "KAAA"})
+    _discover(fake_s3, "IA_ASOS")
+    _lookups(monkeypatch, {"IA_ASOS": None})
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+
+    with pytest.raises(IncompleteFetchError):
+        _manual()
+
+    assert not recording.calls
+    assert not fake_s3.puts
+
+
 def test_shorter_list_is_looked_up_each_run_until_two_lookups_agree(
     monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
 ) -> None:

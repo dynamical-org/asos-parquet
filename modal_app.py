@@ -720,9 +720,10 @@ def _publish_windows(
             networks = get_all_network_ids()
             logger.info(f"Fetching station metadata for {len(networks)} networks...")
             if not manual and not restore_retired_metadata:
-                metadata_options["cache"] = StationCache(
-                    s3, s3_bucket, prefix, now, fallback_only=reconcile
-                )
+                # A concurrent update may have saved a list since the daily run started.
+                cache_now = _utc_now(None) if reconcile and attempt > 1 else now
+                metadata_options["cache"] = StationCache(s3, s3_bucket, prefix, cache_now)
+                metadata_options["fallback_only"] = reconcile
             station_result = fetch_all_stations_result(
                 networks=networks, online_only=True, **metadata_options
             )

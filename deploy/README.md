@@ -172,9 +172,10 @@ configured in `obs.py` / `modal_app.py`:
   So does using a list older than two days or dated in the future. A stale list
   can miss new stations or request retired ones. A new station can take about a
   day to appear; the daily reconciliation fetches its last 72 hours. Published
-  station metadata wins over cached values. Daily reconciliation tries every
-  live list first and uses the same fallback and age alerts on failure. It
-  leaves the saved lists unchanged. Manual reconciliation requires live lists.
+  station metadata wins over cached values. Daily reconciliation uses every
+  successful live lookup, even if the list shrank by more than half. It uses
+  the same fallback and age alerts on lookup failure and leaves the saved
+  lists unchanged. Manual reconciliation requires live lists.
 - **Loud failures** — an unrecovered network failure (including a missing cache),
   a failed observation chunk or zero observations fails the run. Scheduled runs
   still publish what they fetched before failing.

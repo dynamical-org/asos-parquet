@@ -155,6 +155,7 @@ def fetch_all_stations_result(
     *,
     retry_policy: RetryPolicy | None = None,
     cache: StationCache | None = None,
+    fallback_only: bool = False,
 ) -> StationFetchResult:
     """Fetch station metadata for ASOS networks, reporting failed networks.
 
@@ -162,8 +163,9 @@ def fetch_all_stations_result(
         networks: List of network ID strings to fetch. Defaults to US-only networks.
         online_only: If True, only return currently online stations.
         retry_policy: Opt-in bounded per-network retries; None keeps one plain GET
-        cache: Optional fallback for failed scheduled lookups. Twice-hourly updates
-            also reuse each list until its daily refresh is due.
+        cache: Optional saved lists for scheduled lookups.
+        fallback_only: Daily reconciliation uses the cache only after a failed lookup.
+            Twice-hourly updates also reuse current lists and refresh those due.
 
     Returns:
         StationFetchResult with all station metadata and the failed network IDs
@@ -174,9 +176,11 @@ def fetch_all_stations_result(
     saved: dict[str, tuple[pd.DataFrame, pd.Timedelta]] = {}
     if cache is not None:
         cache.load()
+    refresh_cache = None if fallback_only else cache
+    if refresh_cache is not None:
         # Spread the refreshes evenly over the day by position in the network list.
         for index, network_id in enumerate(networks):
-            entry = cache.reuse(network_id, pd.Timedelta(days=1) * index / len(networks))
+            entry = refresh_cache.reuse(network_id, pd.Timedelta(days=1) * index / len(networks))
             if entry is not None:
                 saved[network_id] = entry
         logger.info(f"Reusing {len(saved)} saved station lists, {len(networks) - len(saved)} due")
@@ -189,7 +193,7 @@ def fetch_all_stations_result(
     network_kwargs: dict[str, Any] = (
         {"retry_policy": retry_policy} if retry_policy is not None else {}
     )
-    if cache is not None:
+    if refresh_cache is not None:
         network_kwargs["require_online_flag"] = True
     with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_REQUESTS * 2) as executor:
         futures = {
@@ -201,8 +205,8 @@ def fetch_all_stations_result(
             network_id = futures[future]
             try:
                 df = future.result()
-                if cache is not None:
-                    cache.remember(network_id, df)
+                if refresh_cache is not None:
+                    refresh_cache.remember(network_id, df)
                 if not df.empty:
                     all_stations.append(df)
             except Exception as e:
@@ -214,8 +218,8 @@ def fetch_all_stations_result(
                     saved[network_id] = fallback
                     cached_networks.append(network_id)
 
-    if cache is not None:
-        cache.save()
+    if refresh_cache is not None:
+        refresh_cache.save()
 
     def claimed(frame: pd.DataFrame) -> pd.Series:
         return frame.loc[frame["online"], "station"] if online_only else frame["station"]
