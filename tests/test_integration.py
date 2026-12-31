@@ -1,7 +1,7 @@
 """Integration tests that validate data after actual ingest.
 
-These tests require network access and perform real data fetching.
-Run with: pytest tests/test_integration.py -v
+Run the network tests with `uv run pytest -m live_iem`.
+The existing-file check only needs local data.
 """
 
 import pandas as pd
@@ -14,6 +14,7 @@ from asos_parquet.stations import fetch_all_stations, fetch_network_stations
 from asos_parquet.validation import validate_geoparquet
 
 
+@pytest.mark.live_iem
 class TestStationFetching:
     """Test station metadata fetching."""
 
@@ -44,6 +45,7 @@ class TestStationFetching:
         assert all(online_stations["online"])
 
 
+@pytest.mark.live_iem
 class TestObservationFetching:
     """Test observation data fetching."""
 
@@ -76,6 +78,7 @@ class TestObservationFetching:
         assert df["station"].nunique() >= 1
 
 
+@pytest.mark.live_iem
 class TestGeoparquetCreation:
     """Test geoparquet creation and validation."""
 
