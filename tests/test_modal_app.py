@@ -2313,7 +2313,7 @@ def test_station_that_moved_networks_comes_from_the_newest_saved_list(
     assert list(result.stations.state) == ["GA"]
 
 
-def test_daily_reconciliation_ignores_current_saved_lists(
+def test_daily_reconciliation_prefers_live_stations_without_replacing_saved_lists(
     monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
 ) -> None:
     monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS"])
@@ -2322,9 +2322,30 @@ def test_daily_reconciliation_ignores_current_saved_lists(
     modal_app._update_asos_data_impl(now=NOW)
 
     calls = _lookups(monkeypatch, {"IA_ASOS": "KBBB"})
-    modal_app._reconcile_asos_data_impl(None, False, now=NOW)
+    saved = fake_s3.cache
+    result = modal_app._reconcile_asos_data_impl(None, False, now=NOW)
+    assert result["status"] == "success"
     assert calls == ["IA_ASOS"]
     assert "KBBB" in recording.calls[-1][0]
+    assert fake_s3.cache == saved
+
+
+def test_daily_timeout_keeps_saved_station_absent_from_partition(
+    monkeypatch: pytest.MonkeyPatch, fake_s3: FakeS3
+) -> None:
+    _disable_retry_waits(monkeypatch)
+    monkeypatch.setattr("asos_parquet.config.get_all_network_ids", lambda: ["IA_ASOS", "GA_ASOS"])
+    recording = _fake_fetch(monkeypatch, _observations(_recent()))
+    _lookups(monkeypatch, {"IA_ASOS": "KAAA", "GA_ASOS": "KBBB"})
+    modal_app._update_asos_data_impl(now=NOW)
+
+    _lookups(monkeypatch, {"IA_ASOS": "KAAA", "GA_ASOS": None})
+    recording.responses = [_observations(_recent(), station="KBBB")]
+    result = modal_app._reconcile_asos_data_impl(None, False, now=NEXT_DAY)
+
+    assert result["status"] == "degraded"
+    assert set(recording.calls[-1][0]) == {"KAAA", "KBBB"}
+    assert "KBBB" in set(fake_s3.put_frame()["station"])
 
 
 def test_shorter_list_is_looked_up_each_run_until_two_lookups_agree(

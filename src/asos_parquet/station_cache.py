@@ -1,4 +1,4 @@
-"""Saved IEM station lists for the twice-hourly publisher, each refreshed about daily."""
+"""Saved IEM station lists for scheduled publishers, each refreshed about daily."""
 
 import json
 import logging
@@ -32,12 +32,18 @@ def _validate(frame: pd.DataFrame) -> None:
 
 
 class StationCache:
-    """One conditional S3 write per discovery, independent timestamps per network."""
+    """At most one conditional S3 write per discovery, independent timestamps per network.
 
-    def __init__(self, s3: Any, bucket: str, prefix: str, now: pd.Timestamp) -> None:
+    In fallback-only mode every network gets a live lookup and the saved lists stay read-only.
+    """
+
+    def __init__(
+        self, s3: Any, bucket: str, prefix: str, now: pd.Timestamp, *, fallback_only: bool = False
+    ) -> None:
         self.s3 = s3
         self.location = {"Bucket": bucket, "Key": f"{prefix}/_stations/v1.json"}
         self.now = now
+        self.fallback_only = fallback_only
         self.entries: dict[str, Any] = {}
         self.condition: dict[str, str] = {}
         self.dirty = False
@@ -89,6 +95,8 @@ class StationCache:
         if 2 * online < previous:
             logger.error("%s dropped from %d to %d online stations", network, previous, online)
             raise ValueError("lost more than half the online stations")
+        if self.fallback_only:
+            return  # Daily reconciliation validates live lists but leaves refreshes to updates.
         entry: dict[str, Any] = {"at": self.now.isoformat()}
         if online:
             entry["rows"] = json.loads(frame.to_json(orient="records", double_precision=15))
@@ -115,6 +123,8 @@ class StationCache:
         lookup succeeds. Missing, damaged and future-dated entries are always due, and
         so is a list that lost online stations until two lookups in a row agree.
         """
+        if self.fallback_only:
+            return None
         try:
             frame, age = self._saved(network)
         except Exception:

@@ -162,8 +162,8 @@ def fetch_all_stations_result(
         networks: List of network ID strings to fetch. Defaults to US-only networks.
         online_only: If True, only return currently online stations.
         retry_policy: Opt-in bounded per-network retries; None keeps one plain GET
-        cache: Optional saved lists for the twice-hourly update only. Each is reused
-            until its daily refresh is due, and is the fallback if that lookup fails.
+        cache: Optional fallback for failed scheduled lookups. Twice-hourly updates
+            also reuse each list until its daily refresh is due.
 
     Returns:
         StationFetchResult with all station metadata and the failed network IDs
