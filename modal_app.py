@@ -43,10 +43,11 @@ Concurrency guarantee (snapshot-based):
       read, so our table is at least as new as theirs provided IEM's table only
       moves forward. If IEM serves an older table, scheduled runs publish it
       (fresh table wins); the manual gate rejects the metadata change.
-      Reconciliation looks up every list on every attempt. Twice-hourly runs
-      reuse each network's saved list until its daily refresh, and after a
-      failed refresh. Cached IDs still get observations, and published metadata
-      takes precedence over cached values for those IDs. A rebase also reuses
+      Reconciliation looks up every list on every attempt. Both schedules fall
+      back to saved lists on lookup failure. Twice-hourly runs also reuse each
+      network's saved list until its daily refresh. Cached IDs still get
+      observations, and published metadata takes precedence over cached values
+      for those IDs. A twice-hourly rebase also reuses
       lists its earlier attempt saved, so a metadata change they carried waits
       for the next refresh or reconciliation.
 
@@ -718,8 +719,11 @@ def _publish_windows(
             # Anyone publishing after our GET makes our PUT 412.
             networks = get_all_network_ids()
             logger.info(f"Fetching station metadata for {len(networks)} networks...")
-            if not manual and not reconcile and not restore_retired_metadata:
-                metadata_options["cache"] = StationCache(s3, s3_bucket, prefix, now)
+            if not manual and not restore_retired_metadata:
+                # A concurrent update may have saved a list since the daily run started.
+                cache_now = _utc_now(None) if reconcile and attempt > 1 else now
+                metadata_options["cache"] = StationCache(s3, s3_bucket, prefix, cache_now)
+                metadata_options["fallback_only"] = reconcile
             station_result = fetch_all_stations_result(
                 networks=networks, online_only=True, **metadata_options
             )

@@ -1,4 +1,4 @@
-"""Saved IEM station lists for the twice-hourly publisher, each refreshed about daily."""
+"""Saved IEM station lists for scheduled publishers, each refreshed about daily."""
 
 import json
 import logging
