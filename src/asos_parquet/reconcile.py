@@ -449,7 +449,9 @@ def compose_partition(
         retired = retired_station_metadata()
         retired = retired[~retired["station"].isin(stations["station"])]
         enrichment = pd.concat([stations, retired], ignore_index=True)
-    if existing is not None and not existing.empty:
+    if existing is None:
+        enrichment = _text_metadata_as(None, enrichment)
+    elif not existing.empty:
         # A daily run or concurrent writer may have newer metadata than the cache.
         if cached_ids:
             known = existing.loc[
@@ -468,20 +470,27 @@ def compose_partition(
     )
 
 
-def _text_metadata_as(existing: pd.DataFrame, stations: pd.DataFrame) -> pd.DataFrame:
+def _text_metadata_as(existing: pd.DataFrame | None, stations: pd.DataFrame) -> pd.DataFrame:
     """Give the station table's text metadata the partition's string dtype.
 
     IEM's station table can type text columns (county, wfo) as object while the stored
     partition reads them back as pandas strings; enrichment would otherwise hand the
-    candidate object columns. Only object -> string is converted, and only when every
-    non-null value is already a str (otherwise ValueError). Every other dtype
-    difference is left unchanged, so the manual gate still sees it.
+    candidate object columns. On the first write, use pandas strings for county and
+    wfo so Arrow writes large_string from the start, as it does on every rewrite.
+    Only object -> string is converted, and only when every non-null value is
+    already a str (otherwise ValueError). Every other dtype difference is left
+    unchanged, so the manual gate still sees it.
     """
     stations = stations.copy()
+    targets = (
+        dict.fromkeys(("county", "wfo"), pd.StringDtype(na_value=np.nan))
+        if existing is None
+        else existing.dtypes.to_dict()
+    )
     for column in STATION_METADATA_COLUMNS:
-        if column not in existing or column not in stations:
+        if column not in stations:
             continue
-        target = existing[column].dtype
+        target = targets.get(column)
         if not isinstance(target, pd.StringDtype) or stations[column].dtype != object:
             continue
         values = stations[column].dropna()

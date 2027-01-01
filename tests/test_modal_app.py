@@ -18,7 +18,7 @@ from asos_parquet.composers import ParquetPublisher
 from asos_parquet.config import ASOS_PARQUET_S3_PREFIX, OBS_S3_PREFIX, get_all_network_ids
 from asos_parquet.fetch import BulkFetchResult, IncompleteFetchError
 from asos_parquet.partitioned import DEFAULT_DATASET_PATH, LEGACY_DATASET_PATH
-from asos_parquet.reconcile import compose_partition, parse_windows
+from asos_parquet.reconcile import compose_partition, parse_windows, written_file_violations
 from asos_parquet.station_cache import StationCache
 from asos_parquet.stations import StationFetchResult, fetch_all_stations_result
 from modal_app import _asos_parquet_s3_prefix, _is_lifecycle_interruption
@@ -1123,6 +1123,35 @@ def test_rollover_creates_new_year_and_heals_the_old_tail(
         (2027, None),
         (2026, "etag-2026-1"),
     ]
+
+
+def test_new_year_with_object_station_text_survives_updates_and_daily_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, bucket: BucketS3, tmp_path: Path
+) -> None:
+    # IEM can return object columns even when every non-null value is a string.
+    _fake_stations(monkeypatch, _stations().astype({"county": object, "wfo": object}))
+    reference = tmp_path / "previous.parquet"
+    reference.write_bytes(bucket.objects[_key(2026)][0])
+    expected: list[pd.Timestamp] = []
+    for run, report in [
+        ("00:20", "00:05"),
+        ("00:50", "00:35"),
+        ("05:35", "04:53"),
+        ("05:50", "05:40"),
+    ]:
+        now = pd.Timestamp(f"2027-01-01T{run}Z")
+        valid = f"2027-01-01T{report}Z"
+        expected.append(pd.Timestamp(valid))
+        _fake_fetch(monkeypatch, _observations(valid))
+        if run == "05:35":
+            modal_app._reconcile_asos_data_impl(None, False, now=now)
+        else:
+            modal_app._update_asos_data_impl(now=now)
+
+        assert _valid(bucket.frame(2027)) == expected
+        published = tmp_path / "published.parquet"
+        published.write_bytes(bucket.objects[_key(2027)][0])
+        assert not written_file_violations(reference, published)
 
 
 def test_rollover_publishes_into_the_new_year_once_it_exists(
